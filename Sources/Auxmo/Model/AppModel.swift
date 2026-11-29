@@ -66,6 +66,8 @@ final class AppModel: ObservableObject {
     }
     /// 引擎每次协调后产出的不可变音频拓扑计划与逐应用路由因果解释。
     @Published private(set) var audioGraphPlan: AudioGraphPlan = .empty
+    /// 最近一次硬件快照确认存活的非聚合真实物理输出表，供独立应用路由与引擎 Sink 共享。
+    private(set) var alivePhysicalOutputs: [AudioOutput] = []
     var routeExplanations: [String: AudioRouteExplanation] { audioGraphPlan.explanations }
     func routeExplanation(for applicationID: String) -> AudioRouteExplanation? {
         audioGraphPlan.explanations[applicationID]
@@ -121,6 +123,9 @@ final class AppModel: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var activationObserver: NSObjectProtocol?
     private var outputRouteListener: AudioObjectPropertyListenerBlock?
+    private var processListListener: AudioObjectPropertyListenerBlock?
+    private var eventRefreshTask: Task<Void, Never>?
+    private var idlePollTick = 0
     private var mediaOutputAddress = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDefaultOutputDevice,
         mScope: kAudioObjectPropertyScopeGlobal,
@@ -128,6 +133,16 @@ final class AppModel: ObservableObject {
     )
     private var systemOutputAddress = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    private var devicesAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    private var processListAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyProcessObjectList,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain
     )
@@ -310,23 +325,51 @@ final class AppModel: ObservableObject {
         diagnosticEventLog.record(category: "routing", message: parts.joined(separator: " | "))
     }
 
-    /// 蓝牙重连可能瞬间改写默认输出。监听 HAL 通知后立即纠正，不能只等两秒轮询。
+    /// 监听默认输出、物理设备列表与音频进程对象列表变化；通过 120ms 去抖合并突发事件，兼顾低延迟响应与低唤醒功耗。
     private func installOutputRouteListener() {
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+        let routeListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor [weak self] in self?.refreshForPeriodicTimer() }
         }
-        outputRouteListener = listener
-        _ = AudioObjectAddPropertyListenerBlock(HAL.system, &mediaOutputAddress, DispatchQueue.main, listener)
-        _ = AudioObjectAddPropertyListenerBlock(HAL.system, &systemOutputAddress, DispatchQueue.main, listener)
+        outputRouteListener = routeListener
+        _ = AudioObjectAddPropertyListenerBlock(HAL.system, &mediaOutputAddress, DispatchQueue.main, routeListener)
+        _ = AudioObjectAddPropertyListenerBlock(HAL.system, &systemOutputAddress, DispatchQueue.main, routeListener)
+
+        let discoveryListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.scheduleEventDrivenRefresh() }
+        }
+        processListListener = discoveryListener
+        _ = AudioObjectAddPropertyListenerBlock(HAL.system, &devicesAddress, DispatchQueue.main, discoveryListener)
+        _ = AudioObjectAddPropertyListenerBlock(HAL.system, &processListAddress, DispatchQueue.main, discoveryListener)
+    }
+
+    private func scheduleEventDrivenRefresh() {
+        guard !isShutdown, !isShuttingDown else { return }
+        eventRefreshTask?.cancel()
+        eventRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled, let self, !self.isShutdown, !self.isShuttingDown else { return }
+            self.eventRefreshTask = nil
+            self.refresh()
+        }
     }
 
     private func removeOutputRouteListener() {
-        guard let outputRouteListener else { return }
-        _ = AudioObjectRemovePropertyListenerBlock(HAL.system, &mediaOutputAddress,
-                                                   DispatchQueue.main, outputRouteListener)
-        _ = AudioObjectRemovePropertyListenerBlock(HAL.system, &systemOutputAddress,
-                                                   DispatchQueue.main, outputRouteListener)
-        self.outputRouteListener = nil
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
+        if let outputRouteListener {
+            _ = AudioObjectRemovePropertyListenerBlock(HAL.system, &mediaOutputAddress,
+                                                       DispatchQueue.main, outputRouteListener)
+            _ = AudioObjectRemovePropertyListenerBlock(HAL.system, &systemOutputAddress,
+                                                       DispatchQueue.main, outputRouteListener)
+            self.outputRouteListener = nil
+        }
+        if let processListListener {
+            _ = AudioObjectRemovePropertyListenerBlock(HAL.system, &devicesAddress,
+                                                       DispatchQueue.main, processListListener)
+            _ = AudioObjectRemovePropertyListenerBlock(HAL.system, &processListAddress,
+                                                       DispatchQueue.main, processListListener)
+            self.processListListener = nil
+        }
     }
 
     func refresh() {
@@ -337,18 +380,35 @@ final class AppModel: ObservableObject {
         refreshApplicationState()
     }
 
-    /// 隐藏且没有用户管理的音频会话时，周期任务只刷新输出路由；
-    /// 进程归属和输入设备枚举留给面板打开或用户主动操作，避免空闲时反复做完整扫描。
+    /// 面板隐藏且当前无活跃播放、无受管会话时降低轮询频率（每 6 秒复核一次），
+    /// 新发声应用和设备插拔由 HAL 属性监听在 120ms 内即时唤醒。
     private func refreshForPeriodicTimer() {
         guard !isShutdown, !isShuttingDown else { return }
         refreshAudio()
-        guard applicationEnvironment != nil, shouldRefreshApplicationStateDuringPolling,
-              pendingAudioSnapshotDeadline == nil, !routing.hasPendingObservation else { return }
-        refreshApplicationState()
+        guard applicationEnvironment != nil, pendingAudioSnapshotDeadline == nil,
+              !routing.hasPendingObservation else { return }
+        if shouldRefreshApplicationStateDuringPolling {
+            idlePollTick = 0
+            refreshApplicationState()
+        } else {
+            idlePollTick += 1
+            if idlePollTick >= 3 {
+                idlePollTick = 0
+                refreshApplicationState()
+            }
+        }
     }
 
     private var shouldRefreshApplicationStateDuringPolling: Bool {
-        true // 统计需要持续观察活跃音频应用，即使统计页面当前没有打开。
+        metersVisible
+            || shouldRefreshInputs
+            || !sessions.isEmpty
+            || !playingApplications.isEmpty
+            || globalSafetyMuteEnabled
+            || processError != nil
+            || !cleanupErrors.isEmpty
+            || outputRouting.phase.isBusy
+            || mixStates.values.contains(where: \.managed)
     }
 
     private func refreshApplicationState() {
@@ -465,7 +525,13 @@ final class AppModel: ObservableObject {
             }
             guard let observed = routing.latestSnapshot else { throw AudioFailure("无法读回当前路由快照") }
             if audio != observed { audio = observed }
-            audioEngine.updatePhysicalOutputs(observed.outputs)
+            let alivePhysical = observed.outputs.filter { output in
+                !output.isAggregate
+                    && output.supportsSimultaneousOutput
+                    && ((try? outputHardware.isAlive(output.id)) ?? false)
+            }
+            alivePhysicalOutputs = alivePhysical
+            audioEngine.updatePhysicalOutputs(alivePhysical)
             if audioError != nil { audioError = nil }
             if let confirmed = outputRouting.confirmed, !outputRouting.phase.isBusy {
                 // 路由请求可能在一次硬件读回内直接确认，不能让 APP 仍绑定旧输出后误判为外部变化。
@@ -532,6 +598,7 @@ final class AppModel: ObservableObject {
             pendingApplicationReapplies.removeAll()
             updateRouteConfirmationActivity()
             if audio != nil { audio = nil }
+            alivePhysicalOutputs = []
             audioEngine.updatePhysicalOutputs([])
             if audioError != error.localizedDescription { audioError = error.localizedDescription }
             headphoneControl = HeadphoneControlSelection()
@@ -545,6 +612,7 @@ final class AppModel: ObservableObject {
     /// 资源释放失败沿用现有清理错误，不能静默掩盖。
     private func suspendUncertainAudioObservation() {
         if audio != nil { audio = nil }
+        alivePhysicalOutputs = []
         audioEngine.updatePhysicalOutputs([])
         headphoneControl = HeadphoneControlSelection()
         if observesHeadphones { headphones.outputUnavailable() }
@@ -812,6 +880,14 @@ final class AppModel: ObservableObject {
         let configured = outputRouting.configured?.memberUIDs
             ?? outputRouting.confirmed?.intent.memberUIDs
             ?? []
+        let routingPolicy: AudioRouteRoutingPolicy = outputRouting.isSimultaneous
+            ? .authorizedGroupOnly
+            : .independentPhysicalOutputs
+        let aliveUIDs = Set(alivePhysicalOutputs.map(\.uid))
+        let offlinePhysicalUIDs = Set((audio?.outputs ?? [])
+            .filter { !$0.isAggregate && !aliveUIDs.contains($0.uid) }
+            .map(\.uid))
+        let unavailableUIDs = Set(outputRouting.unavailableMemberUIDs).union(offlinePhysicalUIDs)
         let world = AudioEngineWorld(
             excludedPID: audioEngine.excludedPID,
             captureAccess: audioCaptureAccess,
@@ -821,14 +897,14 @@ final class AppModel: ObservableObject {
             hasMixerConflict: isFineTuneRunning,
             globalSafetyMute: globalSafetyMuteEnabled,
             metersVisible: metersVisible,
-            routingPolicy: .authorizedGroupOnly,
+            routingPolicy: routingPolicy,
             audioSnapshot: audio,
             confirmedRoute: outputRouting.confirmed,
             multiOutputRoute: multiOutputRoute,
             routingBusy: outputRouting.phase.isBusy,
             routingFailed: outputRouting.phase == .failed,
             configuredMemberUIDs: configured,
-            unavailableMemberUIDs: Set(outputRouting.unavailableMemberUIDs),
+            unavailableMemberUIDs: unavailableUIDs,
             processReadError: processError,
             applications: applications,
             mixStates: mixStates,
@@ -1370,36 +1446,52 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Auxmo 聚合只负责捕获来源；重放必须回到它的真实硬件成员，
-    /// 不能把公开多输出设备再次嵌套成私有聚合的子设备。
+    /// 生成单应用的实际播放路由：多设备模式走组内成员子集，普通单输出模式由 AuxmoAudioEngine 直接分发到所选物理设备。
     private func applicationPlaybackRoute(for output: AudioOutput,
                                           appID: String) throws -> ApplicationPlaybackRoute? {
-        guard output.isAuxmoMultiOutput else { return nil }
-        guard let route = multiOutputRoute,
-              route.deviceID == output.id,
-              route.uid == output.uid else {
-            throw AudioFailure("Auxmo 多设备输出缺少当前成员信息，请重新配置组合")
-        }
         let effective = effectiveApplicationAudioRoute(for: appID)
-        let playbackOutputs: [AudioOutput]
+        if output.isAuxmoMultiOutput {
+            guard let route = multiOutputRoute,
+                  route.deviceID == output.id,
+                  route.uid == output.uid else {
+                throw AudioFailure("Auxmo 多设备输出缺少当前成员信息，请重新配置组合")
+            }
+            let playbackOutputs: [AudioOutput]
+            switch effective {
+            case .custom(let targetUIDs):
+                playbackOutputs = route.outputs.filter { targetUIDs.contains($0.uid) }
+                guard !playbackOutputs.isEmpty else {
+                    throw AudioFailure("应用自定义路由的所选设备当前不可用")
+                }
+            case .allOutputs:
+                playbackOutputs = route.outputs
+            case .waitingForDevices:
+                // 即使未来调用方遗漏等待 guard，这里也绝不能生成全设备重放链。
+                throw AudioFailure("所选输出不可用，已暂停播放")
+            case .configurationUnavailable:
+                throw AppAudioRouteStoreError.readFailed
+            }
+            return try ApplicationPlaybackRoute(output: output,
+                                                playbackOutputs: playbackOutputs,
+                                                groupOutputs: route.outputs,
+                                                mainOutputUID: route.mainOutputUID)
+        }
+
         switch effective {
+        case .allOutputs:
+            return nil
         case .custom(let targetUIDs):
-            playbackOutputs = route.outputs.filter { targetUIDs.contains($0.uid) }
+            let playbackOutputs = alivePhysicalOutputs.filter { targetUIDs.contains($0.uid) }
             guard !playbackOutputs.isEmpty else {
                 throw AudioFailure("应用自定义路由的所选设备当前不可用")
             }
-        case .allOutputs:
-            playbackOutputs = route.outputs
+            return try ApplicationPlaybackRoute(independentSource: output,
+                                                playbackOutputs: playbackOutputs)
         case .waitingForDevices:
-            // 即使未来调用方遗漏等待 guard，这里也绝不能生成全设备重放链。
             throw AudioFailure("所选输出不可用，已暂停播放")
         case .configurationUnavailable:
             throw AppAudioRouteStoreError.readFailed
         }
-        return try ApplicationPlaybackRoute(output: output,
-                                            playbackOutputs: playbackOutputs,
-                                            groupOutputs: route.outputs,
-                                            mainOutputUID: route.mainOutputUID)
     }
 
     private func clearApplicationAudioRoute(for applicationID: String) -> Bool {

@@ -396,6 +396,234 @@ struct AuxmoAudioEngineTests {
         #expect(abs(previousLeft - 0.6) < 0.0001)
     }
 
+    @Test @MainActor func sinkStreamUsagePayloadDisablesDuplexInputsAndSelectsPrimaryOutputOnly() {
+        let dummyProc: AudioDeviceIOProc = { _, _, _, _, _, _, _ in noErr }
+        let inputDisableBytes = AudioDeviceSink.makeStreamUsageBytes(
+            ioProc: dummyProc,
+            enabledStreams: [false, false]
+        )
+        inputDisableBytes.withUnsafeBytes { raw in
+            let header = raw.baseAddress!.assumingMemoryBound(to: AudioHardwareIOProcStreamUsage.self)
+            #expect(header.pointee.mNumberStreams == 2)
+            #expect(header.pointee.mIOProc == unsafeBitCast(dummyProc, to: UnsafeMutableRawPointer.self))
+            let flags = raw.baseAddress!
+                .advanced(by: MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn)!)
+                .assumingMemoryBound(to: UInt32.self)
+            #expect(flags[0] == 0)
+            #expect(flags[1] == 0)
+        }
+
+        let primaryOutputBytes = AudioDeviceSink.makeStreamUsageBytes(
+            ioProc: dummyProc,
+            enabledStreams: [true, false, false]
+        )
+        primaryOutputBytes.withUnsafeBytes { raw in
+            let header = raw.baseAddress!.assumingMemoryBound(to: AudioHardwareIOProcStreamUsage.self)
+            #expect(header.pointee.mNumberStreams == 3)
+            let flags = raw.baseAddress!
+                .advanced(by: MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn)!)
+                .assumingMemoryBound(to: UInt32.self)
+            #expect(flags[0] == 1)
+            #expect(flags[1] == 0)
+            #expect(flags[2] == 0)
+        }
+    }
+
+    @Test @MainActor func sinkConfiguresStreamUsageBeforeStartingIOAndCleansUpOnFailure() throws {
+        var events: [String] = []
+        let stereoFormat = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var failStreamUsage = false
+        let hw = AudioSinkHardware(
+            outputFormat: { _ in stereoFormat },
+            createIO: { _, proc, _ in events.append("createIO"); return proc },
+            configureStreamUsage: { _, _ in
+                events.append("configureStreamUsage")
+                if failStreamUsage { throw AudioFailure("注入：配置输入流屏蔽失败") }
+            },
+            bufferFrameSize: { _ in 128 },
+            startIO: { _, _ in events.append("startIO"); return noErr },
+            stopIO: { _, _ in events.append("stopIO"); return noErr },
+            destroyIO: { _, _ in events.append("destroyIO"); return noErr },
+            deviceExists: { _ in false },
+            validateOutput: { _ in }
+        )
+        let dac = AudioOutput(id: 31, uid: "scarlett", name: "Scarlett 4i4", transport: kAudioDeviceTransportTypeUSB)
+        let sink = AudioDeviceSink(output: dac, hardware: hw)
+        try sink.startIfNeeded()
+        #expect(events == ["createIO", "configureStreamUsage", "startIO"])
+        #expect((sink.snapshot.targetLatencyMs ?? 100) < 8)
+        try sink.stop()
+
+        events.removeAll()
+        failStreamUsage = true
+        #expect(throws: AudioFailure.self) { try sink.startIfNeeded() }
+        #expect(events == ["createIO", "configureStreamUsage", "destroyIO"])
+        #expect(sink.isReleased)
+    }
+
+    @Test @MainActor func sinkRendersStereoIntoPrimaryChannelsOfFourChannelHardwareKeepingExtraChannelsSilent() throws {
+        let format4ch = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 16,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 16,
+            mChannelsPerFrame: 4,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        try AudioDeviceSink.validateOutputFormat(format4ch)
+
+        var capturedProc: (AudioDeviceIOProc, UnsafeMutableRawPointer)?
+        let hw = AudioSinkHardware(
+            outputFormat: { _ in format4ch },
+            createIO: { _, proc, ctx in capturedProc = (proc, ctx); return proc },
+            startIO: { _, _ in noErr },
+            stopIO: { _, _ in noErr },
+            destroyIO: { _, _ in capturedProc = nil; return noErr },
+            deviceExists: { _ in false },
+            validateOutput: { _ in }
+        )
+        let iface = AudioOutput(id: 44, uid: "motu", name: "MOTU M4", transport: kAudioDeviceTransportTypeUSB)
+        let sink = AudioDeviceSink(output: iface, hardware: hw)
+        try sink.startIfNeeded()
+
+        let ring = AudioBroadcastRingBuffer(capacityFrames: 8_192, sampleRate: 48_000)
+        var stereo = [Float](repeating: 0, count: 2_048 * 2)
+        for f in 0..<2_048 {
+            stereo[f * 2] = 0.4
+            stereo[f * 2 + 1] = -0.3
+        }
+        stereo.withUnsafeBufferPointer { ptr in
+            ring.writeInterleaved(ptr.baseAddress!, frames: 2_048, channels: 2)
+        }
+        try sink.attachSource(id: "app", ring: ring)
+
+        let (proc, ctx) = try #require(capturedProc)
+        let frames = 1_024
+        let inBuf = UnsafeMutablePointer<Float>.allocate(capacity: frames * 4)
+        let outBuf = UnsafeMutablePointer<Float>.allocate(capacity: frames * 4)
+        inBuf.initialize(repeating: 0, count: frames * 4)
+        outBuf.initialize(repeating: 99, count: frames * 4)
+        defer { inBuf.deallocate(); outBuf.deallocate() }
+        let inList = AudioBufferList.allocate(maximumBuffers: 1)
+        let outList = AudioBufferList.allocate(maximumBuffers: 1)
+        defer { inList.unsafeMutablePointer.deallocate(); outList.unsafeMutablePointer.deallocate() }
+        inList[0] = AudioBuffer(mNumberChannels: 4, mDataByteSize: UInt32(frames * 16), mData: inBuf)
+        outList[0] = AudioBuffer(mNumberChannels: 4, mDataByteSize: UInt32(frames * 16), mData: outBuf)
+        var ts = AudioTimeStamp()
+        _ = proc(iface.id, &ts, inList.unsafePointer, &ts, outList.unsafeMutablePointer, &ts, ctx)
+
+        let lastFrame = frames - 1
+        #expect(abs(outBuf[lastFrame * 4 + 0] - 0.4) < 0.05)
+        #expect(abs(outBuf[lastFrame * 4 + 1] - (-0.3)) < 0.05)
+        #expect(outBuf[lastFrame * 4 + 2] == 0)
+        #expect(outBuf[lastFrame * 4 + 3] == 0)
+        try sink.stop()
+    }
+
+    @Test func adaptiveRingBufferTracksUnderrunAndWidensBackoffForJitterResilience() {
+        let lowLatency128 = AudioSinkEdgeReader.adaptiveTargetFill(
+            frames: 128, nominalRatio: 1, sourceRate: 48_000, capacityFrames: 16_384, backoffFrames: 0
+        )
+        let highQuantum512 = AudioSinkEdgeReader.adaptiveTargetFill(
+            frames: 512, nominalRatio: 1, sourceRate: 48_000, capacityFrames: 16_384, backoffFrames: 0
+        )
+        #expect(lowLatency128 < highQuantum512)
+        #expect(Double(lowLatency128) / 48_000.0 < 0.008)
+
+        let ring = AudioBroadcastRingBuffer(capacityFrames: 4_096, sampleRate: 48_000)
+        let initial = [Float](repeating: 0.25, count: 512 * 2)
+        initial.withUnsafeBufferPointer { ring.writeInterleaved($0.baseAddress!, frames: 512, channels: 2) }
+
+        var reader = AudioSinkEdgeReader(sinkSampleRate: 48_000, initialGain: 1)
+        var left = [Float](repeating: 0, count: 512)
+        var right = [Float](repeating: 0, count: 512)
+        // 首次正常消费后，不再写入新帧，触发一次欠载统计与抖动余量自适应扩张。
+        _ = reader.mixIntoBus(from: ring, leftBus: &left, rightBus: &right, frames: 256, sinkSampleRate: 48_000, disconnecting: false)
+        let beforeTarget = reader.lastTargetFillFrames
+        _ = reader.mixIntoBus(from: ring, leftBus: &left, rightBus: &right, frames: 512, sinkSampleRate: 48_000, disconnecting: false)
+        #expect(reader.underrunCount == 1)
+        _ = reader.mixIntoBus(from: ring, leftBus: &left, rightBus: &right, frames: 256, sinkSampleRate: 48_000, disconnecting: false)
+        #expect(reader.lastTargetFillFrames > beforeTarget)
+    }
+
+    @Test @MainActor func engineAutomaticallyReclaimsIdleSinkShortlyAfterFadeOutCompletes() async throws {
+        let harness = EngineTestHarness()
+        let engine = harness.makeEngine(idleReclaimDelayNanoseconds: 5_000_000)
+        let group = AudioProcessGroup(id: "bundle:com.test.music", bundleID: "com.test.music",
+                                      processIDs: [1001], objectIDs: [501])
+        let session = engine.makeSession(group: group, output: harness.speaker, mode: .mixing)
+        try session.start()
+        #expect(engine.activeSinkUIDs == ["speaker"])
+
+        harness.pumpSource(tapID: 1, amplitude: 0.3, frames: 2_048)
+        _ = harness.pullSink(deviceID: harness.speaker.id, frames: 512)
+
+        // 停止会话后边进入 20ms 淡出；驱动回调完成淡出，引擎后台延迟任务应自动释放空闲物理 Sink。
+        try session.stop()
+        for _ in 0..<4 {
+            _ = harness.pullSink(deviceID: harness.speaker.id, frames: 512)
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(engine.activeSinkUIDs.isEmpty)
+        #expect(engine.sink(for: "speaker") == nil)
+        try engine.shutdown()
+    }
+
+    @Test func graphPlanDiffComputesExactNodeAndEdgeTransitions() {
+        let speaker = AudioOutput(id: 1, uid: "speaker", name: "扬声器", transport: kAudioDeviceTransportTypeBuiltIn)
+        let headphone = AudioOutput(id: 2, uid: "headphone", name: "耳机", transport: kAudioDeviceTransportTypeBluetooth)
+        let snapshot = SystemAudioSnapshot(outputs: [speaker, headphone], selectedID: speaker.id, controls: [:])
+        let group = AudioProcessGroup(id: "bundle:com.test.music", bundleID: "com.test.music",
+                                      processIDs: [101], objectIDs: [201])
+        let app = ApplicationAudioRow(id: group.id, bundleID: group.bundleID, name: "Music",
+                                      applicationURL: nil, group: group, isRunningOutput: true)
+        var mix = ApplicationMixState()
+        mix.enable(outputUID: speaker.uid)
+
+        let worldA = AudioEngineWorld(
+            excludedPID: 99_999,
+            routingPolicy: .independentPhysicalOutputs,
+            audioSnapshot: snapshot,
+            confirmedRoute: ConfirmedOutputRoute(intent: .single(speaker.uid), output: speaker, aggregate: nil),
+            applications: [app],
+            mixStates: [app.id: mix],
+            storedRoutes: [app.id: .custom(deviceUIDs: [speaker.uid])]
+        )
+        let worldB = AudioEngineWorld(
+            excludedPID: 99_999,
+            routingPolicy: .independentPhysicalOutputs,
+            audioSnapshot: snapshot,
+            confirmedRoute: ConfirmedOutputRoute(intent: .single(speaker.uid), output: speaker, aggregate: nil),
+            applications: [app],
+            mixStates: [app.id: mix],
+            storedRoutes: [app.id: .custom(deviceUIDs: [headphone.uid])]
+        )
+        let planA = AudioGraphPlanner.compile(worldA)
+        let planB = AudioGraphPlanner.compile(worldB)
+        let diff = AudioGraphPlanDiff.compute(from: planA, to: planB)
+
+        #expect(diff.addedSources.isEmpty)
+        #expect(diff.removedSources.isEmpty)
+        #expect(diff.updatedSources == [app.id])
+        #expect(diff.addedSinks == [headphone.uid])
+        #expect(diff.removedSinks == [speaker.uid])
+        #expect(diff.addedEdges == [PlannedRouteEdge(sourceID: app.id, sinkUID: headphone.uid)])
+        #expect(diff.removedEdges == [PlannedRouteEdge(sourceID: app.id, sinkUID: speaker.uid)])
+    }
+
     @Test func nonFiniteMessagePackDoubleReturnsNilIntInsteadOfTrapping() {
         #expect(MessagePackValue.double(.nan).intValue == nil)
         #expect(MessagePackValue.double(.infinity).intValue == nil)
@@ -445,7 +673,7 @@ private final class EngineTestHarness {
     private var sourceCallbacks: [AudioDeviceID: (AudioDeviceIOProc, UnsafeMutableRawPointer)] = [:]
     private var sinkCallbacks: [AudioDeviceID: (AudioDeviceIOProc, UnsafeMutableRawPointer)] = [:]
 
-    func makeEngine() -> AuxmoAudioEngine {
+    func makeEngine(idleReclaimDelayNanoseconds: UInt64 = 50_000_000) -> AuxmoAudioEngine {
         let sourceHW = AudioSourceHardware(
             createTap: { _ in
                 let id = self.nextTapID
@@ -493,7 +721,12 @@ private final class EngineTestHarness {
             }
         )
 
-        let engine = AuxmoAudioEngine(sourceHardware: sourceHW, sinkHardware: sinkHW, excludedPID: 99_999)
+        let engine = AuxmoAudioEngine(
+            sourceHardware: sourceHW,
+            sinkHardware: sinkHW,
+            excludedPID: 99_999,
+            idleReclaimDelayNanoseconds: idleReclaimDelayNanoseconds
+        )
         engine.updatePhysicalOutputs([speaker, headphone, usb])
         return engine
     }

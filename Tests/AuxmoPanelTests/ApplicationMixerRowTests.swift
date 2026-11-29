@@ -70,6 +70,55 @@ struct ApplicationMixerRowTests {
         try png.write(to: URL(fileURLWithPath: "/tmp/auxmo-application-row-hover-light.png"))
     }
 
+    @Test @MainActor func independentRoutingMenuUsesFollowSystemDefaultAndAllowsOneClickDeviceSelection() throws {
+        let speaker = AudioOutput(id: 1, uid: "speaker", name: "Speakers",
+                                  transport: kAudioDeviceTransportTypeBuiltIn)
+        let headphones = AudioOutput(id: 2, uid: "headphones", name: "AirPods",
+                                     transport: kAudioDeviceTransportTypeBluetooth)
+        let app = try #require(applicationFixture())
+        var toggled: [String] = []
+        let row = ApplicationMixerRow(
+            app: app,
+            state: ApplicationMixState(),
+            levelSource: ApplicationLevelSource(),
+            metersVisible: false,
+            awaitingStream: false,
+            status: "Engine output: AirPods",
+            toggleMute: {},
+            setGain: { _ in },
+            retryMeter: {},
+            applyConfiguration: {},
+            stopManaging: {},
+            routingEnabled: true,
+            independentRouting: true,
+            audioRoute: .allOutputs,
+            routeOutputs: [speaker, headphones],
+            toggleRouteOutput: { toggled.append($0) }
+        )
+        .font(PanelStyle.bodyFont)
+        .frame(width: PanelMetrics.width - 24)
+        .environment(\.appLanguage, .english)
+        .background(PanelStyle.canvas)
+        let host = NSHostingView(rootView: row)
+        host.frame.size = host.fittingSize
+        host.layoutSubtreeIfNeeded()
+        #expect(host.fittingSize.height <= 46)
+
+        func controls(_ view: NSView) -> [PanelActionControl] {
+            (view as? PanelActionControl).map { [$0] } ?? view.subviews.flatMap(controls)
+        }
+        let branch = try #require(controls(host).first { $0.makeMenu != nil })
+        let menu = try #require(branch.makeMenu?())
+        #expect(menu.items.first?.title == "Follow System Output (Default)")
+        #expect(menu.items.first?.state == .on)
+        let deviceItems = menu.items.filter { $0.title == "Speakers" || $0.title == "AirPods" }
+        #expect(deviceItems.count == 2)
+        #expect(deviceItems.allSatisfy { $0.state == .off && $0.isEnabled })
+        let airpods = try #require(deviceItems.first { $0.title == "AirPods" })
+        _ = airpods.target?.perform(airpods.action, with: airpods)
+        #expect(toggled == ["headphones"])
+    }
+
     @Test @MainActor func effectRowOpensAWindowInsteadOfPresentingAPopover() throws {
         var opened = false
         let image = try renderRow(

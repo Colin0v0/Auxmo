@@ -608,13 +608,21 @@ enum L10n {
         "当前系统输出不支持 APP 独立音量与电平": "The current system output does not support per-app volume and levels",
         "全部输出": "All Outputs",
         "全部输出（默认）": "All Outputs (Default)",
+        "跟随系统输出（默认）": "Follow System Output (Default)",
         "全部输出：自动包含新增设备": "All Outputs: new group devices are included automatically",
         "自定义输出：%@": "Custom output: %@",
+        "引擎输出：%@": "Engine output: %@",
+        "系统直通：%@": "System passthrough: %@",
+        "已启用应用音效 · 输出至 %@": "App effects active · Output to %@",
         "至少选择一台输出设备": "Select at least one output device",
+        "至少需要两台可用输出设备才能自定义应用路由":
+            "At least two available output devices are required for custom app routing",
         "应用路由仅在多设备输出模式下可用":
             "App routing is available only in multi-device output mode",
         "应用路由目标必须来自当前多设备输出组":
             "App routing targets must belong to the current multi-device group",
+        "应用路由目标必须是当前可用的物理输出设备":
+            "App routing targets must be currently available physical output devices",
         "该应用没有稳定身份，不能设置持久应用路由":
             "This app has no stable identity, so its route cannot be saved",
         "已应用自定义路由": "Custom route applied",

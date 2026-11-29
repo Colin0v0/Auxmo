@@ -11,29 +11,36 @@ public final class AuxmoAudioEngine {
     private let sinkHardware: AudioSinkHardware
     public let excludedPID: Int32
     private let ringCapacityFrames: Int
+    private let idleReclaimDelayNanoseconds: UInt64
 
     private var physicalOutputs: [String: AudioOutput] = [:]
     private var sinks: [String: AudioDeviceSink] = [:]
     private var activeSources: [ObjectIdentifier: EngineApplicationSession] = [:]
+    private var idleReclaimTask: Task<Void, Never>?
     public private(set) var latestPlan: AudioGraphPlan = .empty
+    public private(set) var latestPlanDiff: AudioGraphPlanDiff = .empty
 
     public init(sourceHardware: AudioSourceHardware,
                 sinkHardware: AudioSinkHardware,
                 excludedPID: Int32 = getpid(),
-                ringCapacityFrames: Int = 16_384) {
+                ringCapacityFrames: Int = 16_384,
+                idleReclaimDelayNanoseconds: UInt64 = 50_000_000) {
         self.sourceHardware = sourceHardware
         self.sinkHardware = sinkHardware
         self.excludedPID = excludedPID
         self.ringCapacityFrames = ringCapacityFrames
+        self.idleReclaimDelayNanoseconds = idleReclaimDelayNanoseconds
     }
 
     /// 真实运行时入口在主 actor 内取得两类 HAL 适配器，测试入口继续显式注入适配器。
     public convenience init(excludedPID: Int32 = getpid(),
-                            ringCapacityFrames: Int = 16_384) {
+                            ringCapacityFrames: Int = 16_384,
+                            idleReclaimDelayNanoseconds: UInt64 = 50_000_000) {
         self.init(sourceHardware: .live,
                   sinkHardware: .live,
                   excludedPID: excludedPID,
-                  ringCapacityFrames: ringCapacityFrames)
+                  ringCapacityFrames: ringCapacityFrames,
+                  idleReclaimDelayNanoseconds: idleReclaimDelayNanoseconds)
     }
 
     /// 同步当前系统已枚举的真实硬件输出表，并回收已完成淡出且无活跃输入边的空闲物理 Sink。
@@ -51,6 +58,7 @@ public final class AuxmoAudioEngine {
         var adjusted = world
         adjusted.excludedPID = excludedPID
         let plan = AudioGraphPlanner.compile(adjusted)
+        latestPlanDiff = AudioGraphPlanDiff.compute(from: latestPlan, to: plan)
         latestPlan = plan
         return plan
     }
@@ -136,6 +144,7 @@ public final class AuxmoAudioEngine {
         }
 
         _ = try? releaseIdleSinks()
+        scheduleIdleSinkReclamationIfNeeded()
     }
 
     fileprivate func detachAllEdges(sourceKey: String, sinkUIDs: Set<String>) {
@@ -143,6 +152,35 @@ public final class AuxmoAudioEngine {
             sinks[uid]?.detachSource(id: sourceKey)
         }
         _ = try? releaseIdleSinks()
+        scheduleIdleSinkReclamationIfNeeded()
+    }
+
+    private var hasFadingOnlySink: Bool {
+        sinks.values.contains { sink in
+            sink.reclaimRetiredSlots()
+            return sink.activeSourceIDs.isEmpty && sink.hasActiveOrFadingSources
+        }
+    }
+
+    /// 边断开后会先经历 20ms 平滑淡出；延迟回收任务确保淡出结束后约 50ms 内释放物理设备 IOProc，不必等待 2 秒轮询。
+    private func scheduleIdleSinkReclamationIfNeeded() {
+        guard hasFadingOnlySink else {
+            idleReclaimTask?.cancel()
+            idleReclaimTask = nil
+            return
+        }
+        guard idleReclaimTask == nil else { return }
+        let delay = idleReclaimDelayNanoseconds
+        idleReclaimTask = Task { @MainActor [weak self] in
+            defer { self?.idleReclaimTask = nil }
+            for _ in 0..<4 {
+                guard !Task.isCancelled else { return }
+                try? await Task.sleep(nanoseconds: delay)
+                guard !Task.isCancelled, let self else { return }
+                _ = try? self.releaseIdleSinks()
+                if !self.hasFadingOnlySink { return }
+            }
+        }
     }
 
     fileprivate func validateSinkTargets(route: ApplicationPlaybackRoute, fallbackOutput: AudioOutput) throws {
@@ -190,6 +228,8 @@ public final class AuxmoAudioEngine {
 
     /// 引擎退出时完整释放全部 Source 与全部共享物理 Sink。
     public func shutdown() throws {
+        idleReclaimTask?.cancel()
+        idleReclaimTask = nil
         var failures: [Error] = []
         for session in Array(activeSources.values) where !session.isReleased {
             do { try session.stop() }

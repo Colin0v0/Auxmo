@@ -83,13 +83,20 @@ public final class AudioBroadcastRingBuffer: @unchecked Sendable {
     }
 }
 
-/// 单个 Sink 上的输入边读取器：维护独立连续读游标、Catmull-Rom 三次重采样、时钟漂移伺服及 20ms 交叉淡入淡出。
+/// 单个 Sink 上的输入边读取器：维护独立连续读游标、Catmull-Rom 三次重采样、自适应低延迟水位、时钟漂移伺服及 20ms 交叉淡入淡出。
 /// 实例由所属 Sink 的实时线程在激活期间独占访问，不存在跨 Sink 竞争。
 struct AudioSinkEdgeReader {
     private var readCursor: Double = 0
     private var primed = false
     private var smoothedFillError: Double = 0
     private var lastRendered: (Float, Float) = (0, 0)
+    /// 根据欠载历史自适应扩展的抖动余量帧数，连续稳定回调后缓慢回落至低延迟基线。
+    private var adaptiveBackoffFrames: Int = 0
+    private var cleanCallbacksSinceUnderrun: UInt32 = 0
+    private(set) var underrunCount: UInt64 = 0
+    private(set) var overrunCount: UInt64 = 0
+    private(set) var lastDriftPPM: Int32 = 0
+    private(set) var lastTargetFillFrames: Int = 0
     var edgeGain: GainRamp
 
     init(sinkSampleRate: Double, initialGain: Float = 0) {
@@ -101,7 +108,29 @@ struct AudioSinkEdgeReader {
         primed = false
         smoothedFillError = 0
         lastRendered = (0, 0)
+        adaptiveBackoffFrames = 0
+        cleanCallbacksSinceUnderrun = 0
+        underrunCount = 0
+        overrunCount = 0
+        lastDriftPPM = 0
+        lastTargetFillFrames = 0
         edgeGain = GainRamp(sampleRate: max(1, sinkSampleRate), initial: initialGain)
+    }
+
+    /// 按硬件回调帧数与欠载余量计算低延迟目标缓冲水位（128 帧约 5~6ms，256 帧约 9~10ms，512 帧约 17~18ms）。
+    @inline(__always)
+    static func adaptiveTargetFill(frames: Int,
+                                   nominalRatio: Double,
+                                   sourceRate: Double,
+                                   capacityFrames: Int,
+                                   backoffFrames: Int) -> Int {
+        let quantum = max(64, frames)
+        let neededSourceFrames = Int(ceil(Double(quantum) * nominalRatio)) + 3
+        let baseTarget = Int(ceil(Double(quantum) * nominalRatio * 1.5)) + 64
+        let maxBackoff = Int(sourceRate * 0.030)
+        let clampedBackoff = max(0, min(maxBackoff, backoffFrames))
+        let desired = max(neededSourceFrames + 32, baseTarget + clampedBackoff)
+        return min(capacityFrames / 2, desired)
     }
 
     /// 将当前边的样本叠加进 Sink 混音总线；当请求断开且淡出至完全静音后返回 `true` 以通知槽位退役。
@@ -122,10 +151,14 @@ struct AudioSinkEdgeReader {
         let writeSeq = ring.writeSequence.load(ordering: .acquiring)
 
         let neededSourceFrames = Int(ceil(Double(frames) * nominalRatio)) + 3
-        let targetFill = min(
-            ring.capacityFrames / 2,
-            max(Int(sourceRate * 0.020), neededSourceFrames * 2)
+        let targetFill = Self.adaptiveTargetFill(
+            frames: frames,
+            nominalRatio: nominalRatio,
+            sourceRate: sourceRate,
+            capacityFrames: ring.capacityFrames,
+            backoffFrames: adaptiveBackoffFrames
         )
+        lastTargetFillFrames = targetFill
 
         if !sourceActive {
             fadeTailIntoBus(leftBus: leftBus, rightBus: rightBus, frames: frames)
@@ -152,22 +185,36 @@ struct AudioSinkEdgeReader {
         let maxCapacityWindow = Double(ring.capacityFrames - 128)
         if available > maxCapacityWindow {
             // 消费者落后超过环形窗口安全裕量时重新对齐到目标水位。
+            overrunCount &+= 1
             readCursor = max(0, Double(writeSeq) - Double(targetFill))
             available = Double(targetFill)
             smoothedFillError = 0
         }
 
         if available < Double(neededSourceFrames) {
-            // 源应用暂停或回调抖动造成欠载：平滑衰减末样本避免截断爆音，下次重新预热淡入。
+            // 源应用暂停或回调抖动造成欠载：平滑衰减末样本避免截断爆音，并按步长扩充抖动余量。
+            underrunCount &+= 1
+            cleanCallbacksSinceUnderrun = 0
+            let maxBackoff = Int(sourceRate * 0.030)
+            adaptiveBackoffFrames = min(maxBackoff, adaptiveBackoffFrames + max(64, frames))
             fadeTailIntoBus(leftBus: leftBus, rightBus: rightBus, frames: frames)
             primed = false
             return disconnecting && edgeGain.current == 0
+        }
+
+        if adaptiveBackoffFrames > 0 {
+            cleanCallbacksSinceUnderrun &+= 1
+            if cleanCallbacksSinceUnderrun >= 200 {
+                cleanCallbacksSinceUnderrun = 0
+                adaptiveBackoffFrames = max(0, adaptiveBackoffFrames - max(16, frames / 4))
+            }
         }
 
         let fillError = available - Double(targetFill)
         smoothedFillError += 0.05 * (fillError - smoothedFillError)
         // 时钟漂移补偿限制在 ±0.5% 以内，消除异源晶振漂移而不引入可听音高抖动。
         let driftAdjust = max(-0.005, min(0.005, smoothedFillError * 0.000_002))
+        lastDriftPPM = Int32((driftAdjust * 1_000_000).rounded())
         let step = nominalRatio * (1.0 + driftAdjust)
         let maxIndex = writeSeq &- 1
         let targetGain: Float = disconnecting ? 0 : 1
