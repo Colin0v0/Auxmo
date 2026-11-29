@@ -201,6 +201,83 @@ public struct AudioGraphPlan: Equatable, Sendable {
     }
 }
 
+/// 两次音频图编译之间的声明式拓扑增量，用于执行器精确增删改节点与路由边。
+public struct AudioGraphPlanDiff: Equatable, Sendable {
+    public static let empty = AudioGraphPlanDiff(
+        addedSources: [],
+        removedSources: [],
+        updatedSources: [],
+        addedSinks: [],
+        removedSinks: [],
+        addedEdges: [],
+        removedEdges: []
+    )
+
+    public let addedSources: [String]
+    public let removedSources: [String]
+    public let updatedSources: [String]
+    public let addedSinks: [String]
+    public let removedSinks: [String]
+    public let addedEdges: [PlannedRouteEdge]
+    public let removedEdges: [PlannedRouteEdge]
+
+    public var isEmpty: Bool {
+        addedSources.isEmpty && removedSources.isEmpty && updatedSources.isEmpty
+            && addedSinks.isEmpty && removedSinks.isEmpty
+            && addedEdges.isEmpty && removedEdges.isEmpty
+    }
+
+    public init(addedSources: [String],
+                removedSources: [String],
+                updatedSources: [String],
+                addedSinks: [String],
+                removedSinks: [String],
+                addedEdges: [PlannedRouteEdge],
+                removedEdges: [PlannedRouteEdge]) {
+        self.addedSources = addedSources
+        self.removedSources = removedSources
+        self.updatedSources = updatedSources
+        self.addedSinks = addedSinks
+        self.removedSinks = removedSinks
+        self.addedEdges = addedEdges
+        self.removedEdges = removedEdges
+    }
+
+    public static func compute(from previous: AudioGraphPlan, to next: AudioGraphPlan) -> Self {
+        let prevSourceKeys = Set(previous.sources.keys)
+        let nextSourceKeys = Set(next.sources.keys)
+        let addedSources = nextSourceKeys.subtracting(prevSourceKeys).sorted()
+        let removedSources = prevSourceKeys.subtracting(nextSourceKeys).sorted()
+        let updatedSources = prevSourceKeys.intersection(nextSourceKeys)
+            .filter { previous.sources[$0] != next.sources[$0] }
+            .sorted()
+
+        let prevSinkKeys = Set(previous.sinks.keys)
+        let nextSinkKeys = Set(next.sinks.keys)
+        let addedSinks = nextSinkKeys.subtracting(prevSinkKeys).sorted()
+        let removedSinks = prevSinkKeys.subtracting(nextSinkKeys).sorted()
+
+        let prevEdgeSet = Set(previous.edges.map { "\($0.sourceID)->\($0.sinkUID)" })
+        let nextEdgeSet = Set(next.edges.map { "\($0.sourceID)->\($0.sinkUID)" })
+        let addedEdges = next.edges
+            .filter { !prevEdgeSet.contains("\($0.sourceID)->\($0.sinkUID)") }
+            .sorted { ($0.sourceID, $0.sinkUID) < ($1.sourceID, $1.sinkUID) }
+        let removedEdges = previous.edges
+            .filter { !nextEdgeSet.contains("\($0.sourceID)->\($0.sinkUID)") }
+            .sorted { ($0.sourceID, $0.sinkUID) < ($1.sourceID, $1.sinkUID) }
+
+        return AudioGraphPlanDiff(
+            addedSources: addedSources,
+            removedSources: removedSources,
+            updatedSources: updatedSources,
+            addedSinks: addedSinks,
+            removedSinks: removedSinks,
+            addedEdges: addedEdges,
+            removedEdges: removedEdges
+        )
+    }
+}
+
 /// 单个物理设备 Sink 的只读所有权诊断快照（不读取 HAL，不包含样本内容）。
 public struct AudioSinkResourceSnapshot: Codable, Equatable, Sendable {
     public enum Stage: String, Codable, Sendable {
@@ -217,6 +294,10 @@ public struct AudioSinkResourceSnapshot: Codable, Equatable, Sendable {
     public let activeSourceIDs: [String]
     public let fadingOutSourceIDs: [String]
     public let replayEnabled: Bool
+    public let underrunCount: UInt64
+    public let overrunCount: UInt64
+    public let driftPPM: Int32
+    public let targetLatencyMs: Double?
 
     public init(deviceID: AudioDeviceID,
                 uid: String,
@@ -225,7 +306,11 @@ public struct AudioSinkResourceSnapshot: Codable, Equatable, Sendable {
                 sampleRate: Double?,
                 activeSourceIDs: [String],
                 fadingOutSourceIDs: [String],
-                replayEnabled: Bool) {
+                replayEnabled: Bool,
+                underrunCount: UInt64 = 0,
+                overrunCount: UInt64 = 0,
+                driftPPM: Int32 = 0,
+                targetLatencyMs: Double? = nil) {
         self.deviceID = deviceID
         self.uid = uid
         self.name = name
@@ -234,6 +319,10 @@ public struct AudioSinkResourceSnapshot: Codable, Equatable, Sendable {
         self.activeSourceIDs = activeSourceIDs
         self.fadingOutSourceIDs = fadingOutSourceIDs
         self.replayEnabled = replayEnabled
+        self.underrunCount = underrunCount
+        self.overrunCount = overrunCount
+        self.driftPPM = driftPPM
+        self.targetLatencyMs = targetLatencyMs
     }
 }
 

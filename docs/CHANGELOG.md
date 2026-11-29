@@ -2,6 +2,14 @@
 
 这里保留已记录的版本历史。历史条目描述当时的实现，不代表当前操作方式；当前用法请参阅 README。
 
+## 0.5.1 独立物理路由、双工硬件兼容与低延迟引擎
+
+- 开放无需系统多设备聚合的单应用独立物理输出路由：普通模式下存在两台及以上在线物理输出时，混音器直接提供“跟随系统输出（默认）”与单/多物理设备一键路由；所有目标离线时保持安全静音等待，重连后自动恢复。
+- 物理输出 Sink 支持双工音频接口与多流/多声道 DAC：启动前通过 `kAudioDevicePropertyIOProcStreamUsage` 显式关闭所有输入流并仅启用主输出流，杜绝激活麦克风与系统橙点，多声道设备向主 L/R 声道渲染且其余声道保持静音。
+- 优化 `AudioBroadcastRingBuffer` 与 `AuxmoAudioEngine`：按硬件回调帧数自适应降低目标缓冲延迟并在欠载时平滑扩展余量，在诊断快照中导出欠载/超载计数、时钟漂移（PPM）与目标延迟（ms）；新增声明式拓扑增量 `AudioGraphPlanDiff` 与淡出后约 50ms 自动回收空闲物理 Sink。
+- 新增 `kAudioHardwarePropertyDevices` 与 `kAudioHardwarePropertyProcessObjectList` 的 120ms 去抖事件驱动刷新，空闲隐藏时降低周期轮询唤醒；混音器行悬停提示与右键菜单直接展示实时音频去向。
+- 版本提升到 0.5.1（54）。
+
 ## 0.5.0 AuxmoAudioEngine 实时音频图核心
 
 - 引入 `AuxmoAudioEngine` 核心音频图引擎：每个应用建模为独立 `AudioAppSource` 捕获与处理节点链，每台物理输出设备共享唯一 `AudioDeviceSink` 混音总线与 0.98 峰值安全限幅器，消除逐应用重复创建私有输出聚合。

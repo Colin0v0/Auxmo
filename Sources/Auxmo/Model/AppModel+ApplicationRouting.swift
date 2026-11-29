@@ -3,19 +3,21 @@ import AuxmoCore
 
 /// 约束用户的路由选择；会话创建/释放仍只能回到 AppModel 的协调入口。
 extension AppModel {
-    /// 路由入口只在已确认、稳定的多设备组中出现；切换中的半成品组合不允许用户误选。
+    /// 非多设备模式下，AuxmoAudioEngine 直接把单个应用路由到任意在线物理输出，不再依赖系统聚合设备。
+    var isIndependentApplicationRoutingMode: Bool {
+        !outputRouting.isSimultaneous && outputRouting.confirmed?.output.isAggregate == false
+    }
+
+    /// 路由入口在两类稳定场景出现：已确认的多设备组（>1 成员），或普通模式下存在两台及以上在线物理输出。
     var applicationAudioRoutingEnabled: Bool {
         guard applicationRouteConfigurationAvailable, audioCaptureAccess.allowsApplicationAudio,
               outputRouting.phase != .failed,
               !outputRouting.phase.isBusy,
-              outputRouting.isSimultaneous,
-              let confirmed = outputRouting.confirmed,
-              confirmed.intent.isSimultaneous else { return false }
-        let configured = outputRouting.configured?.memberUIDs ?? confirmed.intent.memberUIDs
-        return Set(configured.filter { !$0.isEmpty }).count > 1
+              let context = applicationRouteContext else { return false }
+        return Set(context.configuredUIDs.filter { !$0.isEmpty }).count > 1
     }
 
-    /// 菜单只展示当前真实可播放的组成员；暂时离线但仍在组内的 UID 会保留在持久化意图里。
+    /// 菜单只展示当前真实可播放的物理目标；暂时离线的 UID 会保留在持久化意图里等待重连恢复。
     var availableApplicationRouteOutputs: [AudioOutput] {
         applicationRouteContext?.activeOutputs ?? []
     }
@@ -50,8 +52,7 @@ extension AppModel {
 
     func resolvedApplicationAudioRoute(for applicationID: String) -> ResolvedAppAudioRoute? {
         guard let stored = applicationAudioRoute(for: applicationID) else { return nil }
-        // 组合切换、失败、缩成单成员或退出模式时仍保留自定义意图。
-        // 没有可信的组上下文就等待，不用当前默认设备替代用户选定的目标。
+        // 组合切换、失败或目标离线时仍保留自定义意图；没有在线目标就进入等待，绝不用默认扬声器替代。
         let context = applicationRouteContext
         return AppAudioRouteResolver.resolve(
             stored: stored,
@@ -60,7 +61,7 @@ extension AppModel {
         )
     }
 
-    /// 设置自定义路由会实际创建/重建应用的 Process Tap 重放链，而不是只改界面勾选。
+    /// 设置自定义路由会实际通过 AuxmoAudioEngine 重连该应用的 Sink 边，而不是只改界面勾选。
     func setApplicationAudioRoute(_ route: AppAudioRoute, for applicationID: String) {
         guard applicationRouteConfigurationAvailable else { return }
         guard refreshAudioCaptureAccess() else { return }
@@ -70,7 +71,7 @@ extension AppModel {
         }
         if case .custom(let deviceUIDs) = route {
             guard applicationAudioRoutingEnabled, let context = applicationRouteContext else {
-                operationError = "应用路由仅在多设备输出模式下可用"
+                operationError = "至少需要两台可用输出设备才能自定义应用路由"
                 return
             }
             guard !deviceUIDs.isEmpty else {
@@ -80,11 +81,13 @@ extension AppModel {
             guard let current = applicationAudioRoute(for: applicationID) else { return }
             let allowed = Set(context.configuredUIDs).union(current.customDeviceUIDs)
             guard deviceUIDs.isSubset(of: allowed) else {
-                operationError = "应用路由目标必须来自当前多设备输出组"
+                operationError = outputRouting.isSimultaneous
+                    ? "应用路由目标必须来自当前多设备输出组"
+                    : "应用路由目标必须是当前可用的物理输出设备"
                 return
             }
         }
-        // 全部输出是明确解除限制的操作；即使组已退出，也允许用户取消自定义路由。
+        // 恢复默认（全部输出/跟随系统输出）是明确解除限制的操作；即使目标离线，也允许取消自定义路由。
 
         var nextRoutes = appAudioRoutes
         if route == .allOutputs {
@@ -98,19 +101,25 @@ extension AppModel {
         }
     }
 
-    /// 复选框只操作当前可播放成员；暂时离线设备会在按 UID 重连后自动回到自定义集合。
+    /// 复选框只操作当前可播放物理目标；普通模式下从默认态点击某设备直接一步路由至该设备。
     func toggleApplicationAudioRouteDevice(_ deviceUID: String, for applicationID: String) {
         guard refreshAudioCaptureAccess() else { return }
         guard applicationAudioRoutingEnabled, let context = applicationRouteContext else {
-            operationError = "应用路由仅在多设备输出模式下可用"
+            operationError = "至少需要两台可用输出设备才能自定义应用路由"
             return
         }
         guard context.activeOutputs.contains(where: { $0.uid == deviceUID }) else {
-            operationError = "应用路由目标必须来自当前多设备输出组"
+            operationError = outputRouting.isSimultaneous
+                ? "应用路由目标必须来自当前多设备输出组"
+                : "应用路由目标必须是当前可用的物理输出设备"
             return
         }
 
         guard let current = applicationAudioRoute(for: applicationID) else { return }
+        if !current.isCustom, !outputRouting.isSimultaneous {
+            setApplicationAudioRoute(.custom(deviceUIDs: [deviceUID]), for: applicationID)
+            return
+        }
         var selected = current.isCustom
             ? current.customDeviceUIDs
             : Set(context.activeOutputs.map(\.uid))
@@ -131,13 +140,17 @@ extension AppModel {
     var applicationRouteContext: (configuredUIDs: [String], activeOutputs: [AudioOutput])? {
         guard applicationRouteConfigurationAvailable, audio != nil, outputRouting.phase != .failed,
               !outputRouting.phase.isBusy,
-              outputRouting.isSimultaneous,
-              let confirmed = outputRouting.confirmed,
-              confirmed.intent.isSimultaneous else { return nil }
-        let configured = outputRouting.configured?.memberUIDs ?? confirmed.intent.memberUIDs
-        let unavailable = Set(outputRouting.unavailableMemberUIDs)
-        let active = (confirmed.aggregate?.outputs ?? [confirmed.output]).filter { !unavailable.contains($0.uid) }
-        return (configured.filter { !$0.isEmpty }, active)
+              let confirmed = outputRouting.confirmed else { return nil }
+        if outputRouting.isSimultaneous, confirmed.intent.isSimultaneous {
+            let configured = outputRouting.configured?.memberUIDs ?? confirmed.intent.memberUIDs
+            let unavailable = Set(outputRouting.unavailableMemberUIDs)
+            let active = (confirmed.aggregate?.outputs ?? [confirmed.output]).filter { !unavailable.contains($0.uid) }
+            return (configured.filter { !$0.isEmpty }, active)
+        }
+        guard !confirmed.output.isAggregate else { return nil }
+        let active = alivePhysicalOutputs
+        guard !active.isEmpty else { return nil }
+        return (active.map(\.uid), active)
     }
 
     func applicationRouteStorageKey(for applicationID: String) -> String? {

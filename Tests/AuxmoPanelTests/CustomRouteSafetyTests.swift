@@ -103,21 +103,21 @@ struct CustomRouteSafetyTests {
     }
 
     @Test func aSavedUnavailableRouteStartsMutedWithoutStartingPlayback() throws {
-        let fixture = try Fixture(savedRoute: .custom(deviceUIDs: ["headphone"]))
+        let fixture = try Fixture(savedRoute: .custom(deviceUIDs: ["headphone"]), offlineIDs: [2])
         defer { fixture.close() }
         let session = try #require(fixture.model.sessions[fixture.id] as? MemoryAudioSession)
         #expect(!session.isActive && session.isSuspendedForOutputChange)
         #expect(!session.isReleased)
         #expect(fixture.model.mixStates[fixture.id]?.failure == nil)
         #expect(fixture.hardware.selections.isEmpty)
-        // 用户明确选“全部输出”才解除这次等待，不需要为取消自定义路由先重建输出组。
+        // 用户明确选“全部输出/跟随系统输出”才解除这次等待，不需要等待离线设备回来。
         fixture.model.setApplicationAudioRoute(.allOutputs, for: fixture.id)
         #expect(fixture.model.applicationAudioRoute(for: fixture.id) == .allOutputs)
         #expect(fixture.model.operationError == nil)
     }
 
     @Test func explicitAllOutputsIsTheOnlyActionThatMayExpandThePausedRoute() throws {
-        let fixture = try Fixture(savedRoute: .custom(deviceUIDs: ["headphone"]))
+        let fixture = try Fixture(savedRoute: .custom(deviceUIDs: ["headphone"]), offlineIDs: [2])
         defer { fixture.close() }
         fixture.model.setApplicationGain(0.4, for: fixture.id)
         fixture.model.toggleApplicationMute(fixture.id)
@@ -173,7 +173,7 @@ struct CustomRouteSafetyTests {
     }
 
     @Test func newAudioProcessesJoinTheSameMutedTapWhileTheTargetIsUnavailable() throws {
-        let fixture = try Fixture(savedRoute: .custom(deviceUIDs: ["headphone"]))
+        let fixture = try Fixture(savedRoute: .custom(deviceUIDs: ["headphone"]), offlineIDs: [2])
         defer { fixture.close() }
         let session = try #require(fixture.model.sessions[fixture.id] as? MemoryAudioSession)
         fixture.audio.objectIDs = [42, 142]
@@ -184,8 +184,47 @@ struct CustomRouteSafetyTests {
         #expect(session.startSuspendedCount == 1)
         #expect(session.playbackHistory.isEmpty)
         #expect(session.stopCount == 0)
+        fixture.hardware.offline.remove(2)
         #expect(fixture.model.startSimultaneousOutput(["speaker", "headphone"]))
         #expect(fixture.model.sessions[fixture.id] === session)
+        #expect(session.isActive && session.playbackUIDs == ["headphone"])
+        #expect(session.stopCount == 0)
+    }
+
+    @Test func independentRoutingRoutesSingleAppWithoutSimultaneousOutputAndPausesOnDisconnect() throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let model = fixture.model
+
+        #expect(model.applicationAudioRoutingEnabled)
+        #expect(model.isIndependentApplicationRoutingMode)
+        #expect(fixture.hardware.created.isEmpty)
+
+        // 普通单输出模式下一步勾选耳机即可直接独立路由，不创建任何公开系统聚合设备。
+        model.toggleApplicationAudioRouteDevice("headphone", for: fixture.id)
+        #expect(fixture.hardware.created.isEmpty)
+        #expect(model.applicationAudioRoute(for: fixture.id) == .custom(deviceUIDs: ["headphone"]))
+        let session = try #require(model.sessions[fixture.id] as? MemoryAudioSession)
+        #expect(session.isActive)
+        #expect(session.playbackUIDs == ["headphone"])
+        #expect(model.routeExplanation(for: fixture.id)?.disposition == .routed)
+        #expect(model.routeExplanation(for: fixture.id)?.activeSinkUIDs == ["headphone"])
+
+        // 再勾选 USB 即可通过引擎同时分发到多台物理输出，依然无需系统聚合。
+        model.toggleApplicationAudioRouteDevice("usb", for: fixture.id)
+        #expect(fixture.hardware.created.isEmpty)
+        #expect(Set(session.playbackUIDs) == Set(["headphone", "usb"]))
+
+        // 目标设备全部离线时保持静音等待，绝不泄漏到默认扬声器。
+        fixture.hardware.offline.formUnion([2, 3])
+        model.refresh()
+        #expect(!session.isActive && session.isSuspendedForOutputChange)
+        #expect(model.effectiveApplicationAudioRoute(for: fixture.id) == .waitingForDevices)
+        #expect(model.routeExplanation(for: fixture.id)?.disposition == .pausedWaitingForDevices)
+
+        // 耳机重新上线后自动恢复到耳机。
+        fixture.hardware.offline.remove(2)
+        model.refresh()
         #expect(session.isActive && session.playbackUIDs == ["headphone"])
         #expect(session.stopCount == 0)
     }
@@ -198,10 +237,11 @@ struct CustomRouteSafetyTests {
         let model: AppModel
         var id: String { audio.row.id }
 
-        init(savedRoute: AppAudioRoute? = nil) throws {
+        init(savedRoute: AppAudioRoute? = nil, offlineIDs: Set<AudioDeviceID> = []) throws {
             defaults = try #require(UserDefaults(suiteName: suite))
             let store = AppAudioRouteStore(defaults: defaults)
             if let savedRoute { try store.save([audio.row.id: savedRoute]) }
+            hardware.offline = offlineIDs
             model = AppModel(outputHardware: hardware.hardware, startsMonitoring: false,
                              applicationAudio: audio.environment, appAudioRouteStore: store,
                              appAudioEffectStore: AppAudioEffectStore(defaults: defaults))

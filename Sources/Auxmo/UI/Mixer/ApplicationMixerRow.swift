@@ -12,9 +12,11 @@ struct ApplicationMixerRow: View {
     let effectsAvailable: Bool
     let audioEffect: AppAudioEffectSettings
     let routingEnabled: Bool
+    let independentRouting: Bool
     let audioRoute: AppAudioRoute?
     let routePaused: Bool
     let routeOutputs: [AudioOutput]
+    let routeExplanation: AudioRouteExplanation?
     let hiddenOutputUIDs: Set<String>?
     let globallyMuted: Bool
     let toggleMute: () -> Void
@@ -41,9 +43,12 @@ struct ApplicationMixerRow: View {
          audioEffect: AppAudioEffectSettings = .disabled,
          updateAudioEffect: @escaping (AppAudioEffectSettings) -> Void = { _ in },
          openApplicationAudioEffects: @escaping () -> Void = {},
-         routingEnabled: Bool = false, audioRoute: AppAudioRoute? = .allOutputs,
+         routingEnabled: Bool = false,
+         independentRouting: Bool = false,
+         audioRoute: AppAudioRoute? = .allOutputs,
          routePaused: Bool = false,
          routeOutputs: [AudioOutput] = [],
+         routeExplanation: AudioRouteExplanation? = nil,
          hiddenOutputUIDs: Set<String>? = [],
          globallyMuted: Bool = false,
          setAudioRoute: @escaping (AppAudioRoute) -> Void = { _ in },
@@ -58,9 +63,11 @@ struct ApplicationMixerRow: View {
         self.effectsAvailable = effectsAvailable
         self.audioEffect = audioEffect
         self.routingEnabled = routingEnabled
+        self.independentRouting = independentRouting
         self.audioRoute = audioRoute
         self.routePaused = routePaused
         self.routeOutputs = routeOutputs
+        self.routeExplanation = routeExplanation
         self.hiddenOutputUIDs = hiddenOutputUIDs
         self.globallyMuted = globallyMuted
         self.toggleMute = toggleMute
@@ -239,8 +246,14 @@ struct ApplicationMixerRow: View {
             Divider()
             if !state.managed { Button(L10n.text("重试电平", language: language), action: retryMeter) }
             Button(L10n.text("重新应用音量", language: language), action: applyConfiguration)
-        } else if !state.managed {
-            Button(L10n.text("应用配置", language: language), action: applyConfiguration)
+        } else {
+            if let explanation = routeExplanation, !explanation.summary.isEmpty {
+                Text(status)
+                Divider()
+            }
+            if !state.managed {
+                Button(L10n.text("应用配置", language: language), action: applyConfiguration)
+            }
         }
         if state.managed { Button(L10n.text("停止管理", language: language), action: stopManaging) }
     }
@@ -262,7 +275,8 @@ struct ApplicationMixerRow: View {
         guard let audioRoute else { return L10n.text("应用路由配置无法读取，请检查本地设置", language: language) }
         if routePaused { return L10n.text("所选输出不可用，已暂停播放", language: language) }
         guard audioRoute.isCustom else {
-            return L10n.text("全部输出：自动包含新增设备", language: language)
+            return L10n.text(independentRouting ? "跟随系统输出（默认）" : "全部输出：自动包含新增设备",
+                             language: language)
         }
         let names = routeOutputs
             .filter { audioRoute.customDeviceUIDs.contains($0.uid) }
@@ -274,7 +288,7 @@ struct ApplicationMixerRow: View {
                            arguments: [names.joined(separator: language == .english ? ", " : "、")])
     }
 
-    /// 菜单只保留“全部输出”与单个设备选择，不再提供额外恢复操作。
+    /// 菜单保留默认路由与单个物理设备选择；普通模式下点击任一设备即一步独立路由至该设备。
     private func routeMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -284,20 +298,30 @@ struct ApplicationMixerRow: View {
             menu.addItem(unavailable)
             return menu
         }
-        let allOutputs = PanelActionMenuItem(title: L10n.text("全部输出（默认）", language: language)) {
+        let defaultTitle = independentRouting ? "跟随系统输出（默认）" : "全部输出（默认）"
+        let allOutputs = PanelActionMenuItem(title: L10n.text(defaultTitle, language: language)) {
             setAudioRoute(.allOutputs)
         }
         allOutputs.state = audioRoute == .allOutputs ? .on : .off
-        // “全部输出”可能包含隐藏成员，不能绕过隐藏状态重新选中它们。
-        allOutputs.isEnabled = hiddenOutputUIDs.map { hidden in
-            Set(routeOutputs.map(\.uid)).isDisjoint(with: hidden)
-        } == true
+        // 多设备组的“全部输出”可能包含隐藏成员；普通模式恢复系统默认输出不受其他隐藏设备阻碍。
+        if independentRouting {
+            allOutputs.isEnabled = true
+        } else {
+            allOutputs.isEnabled = hiddenOutputUIDs.map { hidden in
+                Set(routeOutputs.map(\.uid)).isDisjoint(with: hidden)
+            } == true
+        }
         menu.addItem(allOutputs)
 
         let activeUIDs = Set(routeOutputs.map(\.uid))
-        let selectedActiveUIDs = audioRoute.isCustom
-            ? audioRoute.customDeviceUIDs.intersection(activeUIDs)
-            : activeUIDs
+        let selectedActiveUIDs: Set<String>
+        if audioRoute.isCustom {
+            selectedActiveUIDs = audioRoute.customDeviceUIDs.intersection(activeUIDs)
+        } else if independentRouting {
+            selectedActiveUIDs = []
+        } else {
+            selectedActiveUIDs = activeUIDs
+        }
 
         if !routeOutputs.isEmpty {
             menu.addItem(.separator())
@@ -311,9 +335,10 @@ struct ApplicationMixerRow: View {
             }
             let isSelected = selectedActiveUIDs.contains(output.uid)
             item.state = isSelected ? .on : .off
-            // 最后一个保存的目标不能取消；有离线目标时，用户可以主动取消唯一在线目标而暂停。
+            // 最后一个保存的目标不能取消；普通默认态下任一在线设备都可一键选中。
             let selectedCount = audioRoute.isCustom ? audioRoute.customDeviceUIDs.count : selectedActiveUIDs.count
-            item.isEnabled = hiddenOutputUIDs != nil && !hidden && routingEnabled && !(isSelected && selectedCount == 1)
+            let locksLastSelected = (audioRoute.isCustom || !independentRouting) && isSelected && selectedCount == 1
+            item.isEnabled = hiddenOutputUIDs != nil && !hidden && routingEnabled && !locksLastSelected
             menu.addItem(item)
         }
 
@@ -322,7 +347,7 @@ struct ApplicationMixerRow: View {
             let unavailable = NSMenuItem(
                 title: L10n.format("%d 台所选设备当前不可用", language: language, arguments: [unavailableCount]),
                 action: nil, keyEquivalent: "")
-            // 离线不取消勾选，也不把“全部输出”标成已生效。
+            // 离线不取消勾选，也不把默认项标成已生效。
             unavailable.state = .on
             unavailable.isEnabled = false
             menu.addItem(unavailable)

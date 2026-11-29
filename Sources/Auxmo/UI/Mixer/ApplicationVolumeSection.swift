@@ -90,9 +90,11 @@ struct ApplicationVolumeSection: View {
                                 openApplicationAudioEffects(app.id, app.label, app.applicationURL)
                             },
                             routingEnabled: routingEnabled,
+                            independentRouting: model.isIndependentApplicationRoutingMode,
                             audioRoute: model.applicationAudioRoute(for: app.id),
                             routePaused: model.applicationRoutePlaybackPaused(for: app.id),
                             routeOutputs: model.availableApplicationRouteOutputs,
+                            routeExplanation: model.routeExplanation(for: app.id),
                             hiddenOutputUIDs: settings.hiddenOutputs.map { Set($0.keys) },
                             globallyMuted: model.globalSafetyMuteEnabled,
                             setAudioRoute: { model.setApplicationAudioRoute($0, for: app.id) },
@@ -115,17 +117,42 @@ struct ApplicationVolumeSection: View {
             return L10n.text(model.applicationRoutePlaybackPaused(for: app.id)
                              ? "所选输出不可用，已暂停播放" : "所选输出当前不可用", language: language)
         }
+        let targetNames = activeTargetNames(for: app.id)
         if let session = model.sessions[app.id], session.isActive {
             if model.effectiveApplicationAudioEffect(for: app.id) != nil {
+                if let targetNames {
+                    return L10n.format("已启用应用音效 · 输出至 %@", language: language, arguments: [targetNames])
+                }
                 return L10n.text("已启用应用音效", language: language)
             }
             if model.effectiveApplicationAudioRoute(for: app.id).isCustom {
+                if let targetNames {
+                    return L10n.format("引擎输出：%@", language: language, arguments: [targetNames])
+                }
                 return L10n.text("已应用自定义路由", language: language)
+            }
+            if session.mode == .mixing, let targetNames {
+                return L10n.format("引擎输出：%@", language: language, arguments: [targetNames])
             }
             return L10n.text(session.mode == .mixing ? "已应用音量配置" : "正在读取实时电平",
                              language: language)
         }
         if state.managed { return L10n.text("等待音频流注册后应用", language: language) }
+        if let targetNames, model.routeExplanation(for: app.id)?.disposition == .passthroughSystem {
+            return L10n.format("系统直通：%@", language: language, arguments: [targetNames])
+        }
         return L10n.text(app.registrationLabel, language: language)
+    }
+
+    private func activeTargetNames(for applicationID: String) -> String? {
+        guard let explanation = model.routeExplanation(for: applicationID),
+              !explanation.activeSinkUIDs.isEmpty else { return nil }
+        let namesByUID = Dictionary(
+            (model.audio?.outputs ?? []).map { ($0.uid, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let names = explanation.activeSinkUIDs.compactMap { namesByUID[$0] }
+        guard !names.isEmpty else { return nil }
+        return names.joined(separator: language == .english ? ", " : "、")
     }
 }
