@@ -209,18 +209,23 @@ struct AppAudioSpatialDSP {
             return (dryLeft, dryRight)
         }
 
+        let outputGain = wet * Self.wetOutputGain
+        if channels <= 1 {
+            let wetMono = processChannel(input: dryLeft, channel: 0)
+            tailNeedsReset = true
+            return (dryLeft + wetMono * outputGain, 0)
+        }
+
         let inputLeft = dryLeft + dryRight * tuning.inputCrossFeed
         let inputRight = dryRight + dryLeft * tuning.inputCrossFeed
         let wetLeft = processChannel(input: inputLeft, channel: 0)
-        let wetRight = processChannel(input: inputRight,
-                                      channel: channels > 1 ? 1 : 0)
+        let wetRight = processChannel(input: inputRight, channel: 1)
         tailNeedsReset = true
 
         let sameChannel = 0.5 + tuning.width * 0.5
         let crossChannel = (1 - tuning.width) * 0.5
         let mixedLeft = wetLeft * sameChannel + wetRight * crossChannel
         let mixedRight = wetRight * sameChannel + wetLeft * crossChannel
-        let outputGain = wet * Self.wetOutputGain
         return (dryLeft + mixedLeft * outputGain,
                 dryRight + mixedRight * outputGain)
     }

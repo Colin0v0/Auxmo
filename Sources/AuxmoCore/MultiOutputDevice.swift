@@ -265,7 +265,7 @@ public final class MultiOutputDevice {
                 unresolvedUnmanagedOutputs.removeAll { $0.uid == output.uid }
                 continue
             }
-            guard current.id == output.id, current.isAuxmoMultiOutput,
+            guard current.isAuxmoMultiOutput,
                   fresh.selectedID != current.id, try hardware.selectedSystemOutputID() != current.id else {
                 throw AudioFailure("残留组合仍被系统使用，请明确选择真实输出后再释放")
             }
@@ -312,12 +312,12 @@ public final class MultiOutputDevice {
         do {
             let snapshot = try readSnapshot()
             if let current = snapshot.outputs.first(where: { $0.uid == route.uid }) {
-                guard current.id == route.deviceID, snapshot.selectedID != current.id,
+                guard current.isAuxmoMultiOutput, snapshot.selectedID != current.id,
                       try hardware.selectedSystemOutputID() != current.id else {
                     throw AudioFailure("组合仍是系统输出，尚未释放")
                 }
                 if !destroyRequests.contains(route.uid) {
-                    try hardware.destroy(route.deviceID)
+                    try hardware.destroy(current.id)
                     destroyRequests.insert(route.uid)
                 }
             }
@@ -355,20 +355,23 @@ public final class MultiOutputDevice {
     }
 
     /// 蓝牙重连会换 AudioDeviceID，但聚合和成员的 UID 不变。
-    /// 只有全部成员都仍在枚举中时才刷新句柄；成员短暂消失时保留旧记录，交由 validate 的等待期限处理。
+    /// 即使部分成员暂时离线，也始终刷新聚合本体及在线成员的句柄，避免释放阶段因旧 deviceID 永久死锁。
     @discardableResult
     public func refreshHandles(snapshot: SystemAudioSnapshot) -> Bool {
         guard let route else { return true }
         guard let aggregate = snapshot.outputs.first(where: { $0.uid == route.uid }) else { return false }
-        var members: [AudioOutput] = []
-        for member in route.outputs {
-            guard let current = snapshot.outputs.first(where: { $0.uid == member.uid }) else { return false }
-            members.append(current)
+        var allMembersPresent = true
+        let members: [AudioOutput] = route.outputs.map { member in
+            if let current = snapshot.outputs.first(where: { $0.uid == member.uid }) {
+                return current
+            }
+            allMembersPresent = false
+            return member
         }
         self.route = MultiOutputRoute(deviceID: aggregate.id, uid: route.uid,
                                       outputs: members, mainOutputUID: route.mainOutputUID,
                                       previousOutputUID: route.previousOutputUID,
                                       sampleRate: route.sampleRate)
-        return true
+        return allMembersPresent
     }
 }

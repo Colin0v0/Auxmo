@@ -17,6 +17,8 @@ public final class AuxmoAudioEngine {
     private var sinks: [String: AudioDeviceSink] = [:]
     private var activeSources: [ObjectIdentifier: EngineApplicationSession] = [:]
     private var idleReclaimTask: Task<Void, Never>?
+    private var idleReclaimToken: UInt64 = 0
+    private var isShuttingDown = false
     public private(set) var latestPlan: AudioGraphPlan = .empty
     public private(set) var latestPlanDiff: AudioGraphPlanDiff = .empty
 
@@ -43,14 +45,46 @@ public final class AuxmoAudioEngine {
                   idleReclaimDelayNanoseconds: idleReclaimDelayNanoseconds)
     }
 
-    /// 同步当前系统已枚举的真实硬件输出表，并回收已完成淡出且无活跃输入边的空闲物理 Sink。
+    /// 同步当前系统已枚举的真实硬件输出表：
+    /// 1) 已离线的物理设备立即强制停掉其 Sink（不再干等不可能到来的淡出回调）；
+    /// 2) 同 UID 分配了新 HAL 句柄的在线设备原地迁移 Sink 并保留全部活跃边；
+    /// 3) 回收已完成淡出的空闲物理 Sink。
     public func updatePhysicalOutputs(_ outputs: [AudioOutput]) {
         var map: [String: AudioOutput] = [:]
         for output in outputs where !output.isAggregate {
             map[output.uid] = output
         }
         physicalOutputs = map
+        for (uid, sink) in Array(sinks) {
+            if let latest = map[uid] {
+                if !sink.isReleased, sink.output.id != latest.id {
+                    _ = try? sink.startIfNeeded(updatedOutput: latest)
+                }
+            } else {
+                // 设备已断开，Core Audio 不会再调用其回调完成淡出，直接停止并回收避免僵尸 IOProc 泄漏。
+                do {
+                    try sink.stop()
+                    sinks.removeValue(forKey: uid)
+                } catch {
+                    sink.silence()
+                }
+            }
+        }
         _ = try? releaseIdleSinks()
+    }
+
+    /// 休眠前主动停止全部物理 Sink IOProc，避免音频线程在硬件掉电期间持续回调或残存僵尸句柄。
+    public func forceStopAllSinksForSleep() {
+        idleReclaimTask?.cancel()
+        idleReclaimTask = nil
+        for (uid, sink) in Array(sinks) {
+            do {
+                try sink.stop()
+                sinks.removeValue(forKey: uid)
+            } catch {
+                sink.silence()
+            }
+        }
     }
 
     @discardableResult
@@ -119,6 +153,7 @@ public final class AuxmoAudioEngine {
             sinks[removedUID]?.detachSource(id: sourceKey)
         }
 
+        _ = try? releaseIdleSinks()
         var attachedNow: [String] = []
         do {
             for uid in nextSinkUIDs {
@@ -162,23 +197,63 @@ public final class AuxmoAudioEngine {
         }
     }
 
-    /// 边断开后会先经历 20ms 平滑淡出；延迟回收任务确保淡出结束后约 50ms 内释放物理设备 IOProc，不必等待 2 秒轮询。
+    /// 边断开后会先经历 20ms 平滑淡出；延迟回收任务确保淡出结束后约 50ms 内释放物理设备 IOProc，
+    /// 若硬件已停止回调（拔线/睡眠）导致连续两轮无回调推进，直接强制停掉僵尸 Sink。
     private func scheduleIdleSinkReclamationIfNeeded() {
+        guard !isShuttingDown else { return }
         guard hasFadingOnlySink else {
             idleReclaimTask?.cancel()
             idleReclaimTask = nil
             return
         }
         guard idleReclaimTask == nil else { return }
+        idleReclaimToken &+= 1
+        let token = idleReclaimToken
         let delay = idleReclaimDelayNanoseconds
         idleReclaimTask = Task { @MainActor [weak self] in
-            defer { self?.idleReclaimTask = nil }
-            for _ in 0..<4 {
+            defer {
+                if self?.idleReclaimToken == token {
+                    self?.idleReclaimTask = nil
+                }
+            }
+            var stalledCallbacks: [String: (count: UInt64, ticks: Int)] = [:]
+            for _ in 0..<40 {
                 guard !Task.isCancelled else { return }
                 try? await Task.sleep(nanoseconds: delay)
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
                 _ = try? self.releaseIdleSinks()
+                for (uid, sink) in Array(self.sinks) {
+                    sink.reclaimRetiredSlots()
+                    guard sink.activeSourceIDs.isEmpty, sink.hasActiveOrFadingSources else {
+                        stalledCallbacks.removeValue(forKey: uid)
+                        continue
+                    }
+                    let currentCallbacks = sink.callbackCount
+                    if let previous = stalledCallbacks[uid], previous.count == currentCallbacks {
+                        let nextTicks = previous.ticks + 1
+                        if nextTicks >= 2 {
+                            // 连续两轮延迟窗口内没有任何硬件回调推进，说明设备已停流或断开；强制释放避免永久残留。
+                            if (try? sink.stop()) != nil {
+                                self.sinks.removeValue(forKey: uid)
+                            }
+                            stalledCallbacks.removeValue(forKey: uid)
+                        } else {
+                            stalledCallbacks[uid] = (currentCallbacks, nextTicks)
+                        }
+                    } else {
+                        stalledCallbacks[uid] = (currentCallbacks, 0)
+                    }
+                }
                 if !self.hasFadingOnlySink { return }
+            }
+            // 超过看门狗上限仍仅有淡出边的 Sink 直接兜底强制回收。
+            guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
+            for (uid, sink) in Array(self.sinks) {
+                sink.reclaimRetiredSlots()
+                guard sink.activeSourceIDs.isEmpty, sink.hasActiveOrFadingSources else { continue }
+                if (try? sink.stop()) != nil {
+                    self.sinks.removeValue(forKey: uid)
+                }
             }
         }
     }
@@ -190,12 +265,15 @@ public final class AuxmoAudioEngine {
         }
     }
 
-    fileprivate func checkSinkHealth(sinkUIDs: Set<String>) throws {
+    fileprivate func checkSinkHealth(sourceKey: String, sinkUIDs: Set<String>) throws {
         for uid in sinkUIDs {
             guard let sink = sinks[uid] else {
                 throw AudioFailure("目标物理输出未就绪，正在重试连接")
             }
             try sink.checkHealth()
+            guard sink.hasActiveSource(id: sourceKey) else {
+                throw AudioFailure("应用输出边已从目标物理设备断开，正在重新连接")
+            }
         }
         _ = try? releaseIdleSinks()
     }
@@ -228,6 +306,8 @@ public final class AuxmoAudioEngine {
 
     /// 引擎退出时完整释放全部 Source 与全部共享物理 Sink。
     public func shutdown() throws {
+        isShuttingDown = true
+        defer { isShuttingDown = false }
         idleReclaimTask?.cancel()
         idleReclaimTask = nil
         var failures: [Error] = []
@@ -243,6 +323,8 @@ public final class AuxmoAudioEngine {
                 failures.append(error)
             }
         }
+        idleReclaimTask?.cancel()
+        idleReclaimTask = nil
         if !failures.isEmpty {
             throw AudioResourceFailures(failures, operation: "关闭音频引擎")
         }
@@ -321,17 +403,23 @@ public final class EngineApplicationSession: ApplicationAudioSession {
 
     public func startSuspended() throws {
         guard mode == .mixing, !group.objectIDs.isEmpty else {
+            engine.unregisterSession(self)
             throw AudioFailure("只有具有已注册进程的混音会话才能等待所选输出")
         }
         guard isReleased else { throw AudioFailure("该应用已接管，不能重复启动") }
-        let description = try AudioAppSource.makeTapDescription(
-            group: group,
-            tapDeviceUID: "",
-            mode: mode,
-            suspended: true,
-            excludedPID: engine.excludedPID
-        )
-        try source.createTap(description)
+        do {
+            let description = try AudioAppSource.makeTapDescription(
+                group: group,
+                tapDeviceUID: "",
+                mode: mode,
+                suspended: true,
+                excludedPID: engine.excludedPID
+            )
+            try source.createTap(description)
+        } catch {
+            if isReleased { engine.unregisterSession(self) }
+            throw error
+        }
     }
 
     public func updateProcesses(to group: AudioProcessGroup) throws {
@@ -349,6 +437,7 @@ public final class EngineApplicationSession: ApplicationAudioSession {
             excludedPID: engine.excludedPID
         )
         description.uuid = current.uuid
+        description.muteBehavior = current.muteBehavior
         try source.updateTap(description)
         self.group = group
     }
@@ -431,9 +520,8 @@ public final class EngineApplicationSession: ApplicationAudioSession {
             throw AudioFailure("应用音频会话尚未启动，不能切换输出")
         }
         try validateOutputRoute(output, playbackRoute: playbackRoute)
+        try validateRoutes(playbackRoute)
         do {
-            try validateRoutes(playbackRoute)
-
             // 热路径：进程混音 Tap 与物理输出解耦，仅在共享物理 Sink 总线上做 20ms 交叉淡入淡出重连。
             // 切换输出时不停止捕获回调，避免新捕获聚合预热期间产生空档。
             if source.isCapturing,
@@ -472,6 +560,7 @@ public final class EngineApplicationSession: ApplicationAudioSession {
                 excludedPID: engine.excludedPID
             )
             nextDescription.uuid = currentDescription.uuid
+            nextDescription.muteBehavior = currentDescription.muteBehavior
             try source.updateTap(nextDescription)
             try source.startCapture(mode: mode, gain: muted ? 0 : gain, effect: effectSettings)
             if mode == .mixing {
@@ -488,9 +577,16 @@ public final class EngineApplicationSession: ApplicationAudioSession {
             self.output = output
             self.playbackRoute = playbackRoute
         } catch {
-            do { try suspendForOutputChange() }
-            catch let cleanupError {
-                throw AudioResourceFailures([error, cleanupError], operation: "切换应用输出")
+            if mode == .mixing {
+                do { try suspendForOutputChange() }
+                catch let cleanupError {
+                    throw AudioResourceFailures([error, cleanupError], operation: "切换应用输出")
+                }
+            } else {
+                do { try stop() }
+                catch let cleanupError {
+                    throw AudioResourceFailures([error, cleanupError], operation: "切换应用输出")
+                }
             }
             throw error
         }
@@ -552,7 +648,7 @@ public final class EngineApplicationSession: ApplicationAudioSession {
             throw AudioFailure("实时捕获缓冲布局不匹配，已请求停止接管")
         }
         if mode == .mixing {
-            try engine.checkSinkHealth(sinkUIDs: connectedSinkUIDs)
+            try engine.checkSinkHealth(sourceKey: sessionToken, sinkUIDs: connectedSinkUIDs)
         }
         if let state = source.renderState,
            activityWatchdog.isStalled(expectingAudio: expectingAudio,

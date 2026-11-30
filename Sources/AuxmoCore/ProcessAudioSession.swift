@@ -116,7 +116,9 @@ public struct ApplicationPlaybackRoute: Equatable, Sendable {
     }
 
     /// 独立物理设备路由：捕获应用在系统输出上的流（或全进程立体声流），分发至任意在线真实硬件集合。
-    public init(independentSource: AudioOutput?, playbackOutputs: [AudioOutput]) throws {
+    public init(independentSource: AudioOutput?,
+                playbackOutputs: [AudioOutput],
+                extraAcceptedSourceUIDs: [String] = []) throws {
         guard !playbackOutputs.isEmpty,
               playbackOutputs.allSatisfy(\.supportsSimultaneousOutput) else {
             throw AudioFailure("独立设备路由缺少可用的真实输出硬件")
@@ -136,6 +138,7 @@ public struct ApplicationPlaybackRoute: Equatable, Sendable {
         isStacked = uids.count > 1
         var accepted = Set(uids)
         if !sourceUID.isEmpty { accepted.insert(sourceUID) }
+        for uid in extraAcceptedSourceUIDs where !uid.isEmpty { accepted.insert(uid) }
         acceptedProcessRouteUIDs = accepted
     }
 

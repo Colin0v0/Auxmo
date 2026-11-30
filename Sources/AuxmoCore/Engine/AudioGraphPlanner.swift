@@ -79,25 +79,13 @@ public struct AudioEngineWorld {
 /// 纯函数式音频拓扑编译器：将用户意图与硬件事实编译为确定性的 Source → Node → Sink 计划与路由解释。
 public enum AudioGraphPlanner {
     /// 硬性剔除 Auxmo 自身进程，防止引擎重放的声音再次被 Process Tap 截获形成正反馈啸叫。
+    /// `processIDs` 与 `objectIDs` 各自独立排序，无法按数组下标猜测映射；只要组内含本进程 PID 即安全拒接（fail-closed）。
     public static func sanitizeGroup(_ group: AudioProcessGroup, excludedPID: Int32) -> AudioProcessGroup? {
-        guard excludedPID > 0, group.processIDs.contains(excludedPID) else {
-            return group.objectIDs.isEmpty ? nil : group
+        guard !group.objectIDs.isEmpty else { return nil }
+        if excludedPID > 0, group.processIDs.contains(excludedPID) {
+            return nil
         }
-        if group.processIDs.count == group.objectIDs.count {
-            var filteredPIDs: [Int32] = []
-            var filteredObjects: [AudioObjectID] = []
-            for (pid, obj) in zip(group.processIDs, group.objectIDs) where pid != excludedPID {
-                filteredPIDs.append(pid)
-                filteredObjects.append(obj)
-            }
-            guard !filteredObjects.isEmpty else { return nil }
-            return AudioProcessGroup(id: group.id, bundleID: group.bundleID,
-                                     processIDs: filteredPIDs, objectIDs: filteredObjects)
-        }
-        let remainingPIDs = group.processIDs.filter { $0 != excludedPID }
-        guard !remainingPIDs.isEmpty, !group.objectIDs.isEmpty else { return nil }
-        return AudioProcessGroup(id: group.id, bundleID: group.bundleID,
-                                 processIDs: remainingPIDs, objectIDs: group.objectIDs)
+        return group
     }
 
     public static func compile(_ world: AudioEngineWorld) -> AudioGraphPlan {
@@ -108,7 +96,14 @@ public enum AudioGraphPlanner {
 
         let physicalOutputs: [AudioOutput] = (world.audioSnapshot?.outputs ?? [])
             .filter { !$0.isAggregate && $0.supportsSimultaneousOutput && !world.unavailableMemberUIDs.contains($0.uid) }
-        let physicalByUID = Dictionary(uniqueKeysWithValues: physicalOutputs.map { ($0.uid, $0) })
+        var physicalByUID = Dictionary(physicalOutputs.map { ($0.uid, $0) }, uniquingKeysWith: { _, latest in latest })
+        // 单输出默认设备为 AirPlay/虚拟设备时也纳入只读拓扑表，与 AuxmoAudioEngine 实际回放目标保持一致。
+        if let confirmedOutput = world.confirmedRoute?.output,
+           !confirmedOutput.isAggregate,
+           !world.unavailableMemberUIDs.contains(confirmedOutput.uid),
+           physicalByUID[confirmedOutput.uid] == nil {
+            physicalByUID[confirmedOutput.uid] = confirmedOutput
+        }
 
         let defaultSinkUIDs = resolveDefaultSinkUIDs(world: world, physicalByUID: physicalByUID)
 
@@ -573,13 +568,16 @@ public enum AudioGraphPlanner {
                     throw AudioFailure("应用自定义路由的所选设备当前不可用")
                 }
                 let sourceDevice: AudioOutput?
+                var extraAccepted: [String] = []
                 if let multi = multiOutputRoute, multi.uid == confirmed.output.uid {
                     sourceDevice = multi.outputs.first { $0.uid == multi.mainOutputUID } ?? multi.outputs.first
+                    extraAccepted = [confirmed.output.uid] + multi.outputs.map(\.uid)
                 } else {
                     sourceDevice = confirmed.output
                 }
                 return try ApplicationPlaybackRoute(independentSource: sourceDevice,
-                                                    playbackOutputs: targets)
+                                                    playbackOutputs: targets,
+                                                    extraAcceptedSourceUIDs: extraAccepted)
             case .allOutputs:
                 if confirmed.output.isAuxmoMultiOutput, let multi = multiOutputRoute {
                     return try ApplicationPlaybackRoute(output: confirmed.output,

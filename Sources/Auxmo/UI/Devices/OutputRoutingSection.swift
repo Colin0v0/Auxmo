@@ -291,9 +291,11 @@ struct OutputRoutingSection: View {
     }
 }
 
-/// 隐藏仅影响界面，但必须同时考虑系统真实路由与 Auxmo 已确认的成员。
+/// 隐藏仅影响界面，但必须同时考虑系统真实路由、多设备成员以及引擎正在使用的独立路由 Sink。
 enum OutputHideSafety {
-    static func activeUIDs(audio: SystemAudioSnapshot, routing: OutputRoutingState) -> Set<String> {
+    static func activeUIDs(audio: SystemAudioSnapshot,
+                           routing: OutputRoutingState,
+                           activeEngineSinkUIDs: Set<String> = []) -> Set<String> {
         var uids = Set(audio.outputs.filter {
             $0.id == audio.selectedID || $0.id == routing.actualSystemOutputID
         }.map(\.uid))
@@ -303,12 +305,17 @@ enum OutputHideSafety {
             if let aggregate = confirmed.aggregate { uids.formUnion(aggregate.outputs.map(\.uid)) }
         }
         if routing.isSimultaneous { uids.formUnion(routing.selectedMemberUIDs) }
+        uids.formUnion(activeEngineSinkUIDs)
         return uids
     }
 
     static func canHide(output: AudioOutput, audio: SystemAudioSnapshot, routing: OutputRoutingState,
+                        activeEngineSinkUIDs: Set<String> = [],
                         selectedRouteContains: (String) throws -> Bool) throws -> Bool {
-        guard !routing.phase.isBusy, !activeUIDs(audio: audio, routing: routing).contains(output.uid) else { return false }
+        guard !routing.phase.isBusy,
+              !activeUIDs(audio: audio, routing: routing, activeEngineSinkUIDs: activeEngineSinkUIDs).contains(output.uid) else {
+            return false
+        }
         // HAL 查询失败必须向用户报错，不能把“未知”当作不在使用。
         return try !selectedRouteContains(output.uid)
     }

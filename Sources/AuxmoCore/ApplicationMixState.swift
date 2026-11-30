@@ -58,7 +58,11 @@ public struct ApplicationMixState: Equatable {
     }
     public mutating func disable() { managed = false; boundOutputUID = nil; failureReason = nil }
     public mutating func fail(_ message: String) { failureReason = .other(message) }
-    public mutating func markSystemSleepPaused() { failureReason = .systemSleep }
+    public mutating func markSystemSleepPaused() {
+        // 已有真实失败（DSP/路由/冲突等）不能被休眠覆盖，否则唤醒清除 `.systemSleep` 时会误丢真实故障并自动恢复。
+        guard failureReason == nil else { return }
+        failureReason = .systemSleep
+    }
     public mutating func recoverSystemSleep(outputUID: String) {
         guard managed, failureReason == .systemSleep else { return }
         boundOutputUID = outputUID

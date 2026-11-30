@@ -11,6 +11,10 @@ public final class AudioBroadcastRingBuffer: @unchecked Sendable {
     let writeSequence = Atomic<UInt64>(0)
     let sampleRateBits: Atomic<UInt64>
     let active = Atomic<Bool>(true)
+    /// 每次捕获重启递增代际号，确保读取器等待重启后的新帧，绝不倒退重读暂停前的旧样本。
+    let epoch = Atomic<UInt64>(0)
+    /// 本代捕获的写入起点由 ring 持有，新建 Sink 读取器也必须遵守，不能从历史序号 0 重新读取。
+    let epochStartWriteSequence = Atomic<UInt64>(0)
 
     public init(capacityFrames: Int = 16_384, sampleRate: Double = 48_000) {
         let normalized = Self.nextPowerOfTwo(max(256, capacityFrames))
@@ -36,6 +40,14 @@ public final class AudioBroadcastRingBuffer: @unchecked Sendable {
     }
 
     public func setActive(_ isActive: Bool) {
+        active.store(isActive, ordering: .releasing)
+    }
+
+    /// 捕获启动或重连成功后推进代际号并激活，防止读取端消费暂停前残留在环形缓冲里的旧音频。
+    public func markCaptureStarted(active isActive: Bool) {
+        // 先发布边界、再发布代际号；读取端 acquire 新代际号后才能使用对应边界。
+        epochStartWriteSequence.store(writeSequence.load(ordering: .acquiring), ordering: .relaxed)
+        epoch.wrappingAdd(1, ordering: .releasing)
         active.store(isActive, ordering: .releasing)
     }
 
@@ -88,6 +100,10 @@ public final class AudioBroadcastRingBuffer: @unchecked Sendable {
 struct AudioSinkEdgeReader {
     private var readCursor: Double = 0
     private var primed = false
+    /// 欠载、失活或捕获重启时的写入序号下界：只有新增样本充足才允许重新预热，且游标绝不倒退越过此界。
+    private var minResumeWriteSeq: UInt64 = 0
+    private var observedEpoch: UInt64 = 0
+    private var hasObservedEpoch = false
     private var smoothedFillError: Double = 0
     private var lastRendered: (Float, Float) = (0, 0)
     /// 根据欠载历史自适应扩展的抖动余量帧数，连续稳定回调后缓慢回落至低延迟基线。
@@ -106,6 +122,9 @@ struct AudioSinkEdgeReader {
     mutating func reset(sinkSampleRate: Double, initialGain: Float = 0) {
         readCursor = 0
         primed = false
+        minResumeWriteSeq = 0
+        observedEpoch = 0
+        hasObservedEpoch = false
         smoothedFillError = 0
         lastRendered = (0, 0)
         adaptiveBackoffFrames = 0
@@ -125,12 +144,12 @@ struct AudioSinkEdgeReader {
                                    capacityFrames: Int,
                                    backoffFrames: Int) -> Int {
         let quantum = max(64, frames)
-        let neededSourceFrames = Int(ceil(Double(quantum) * nominalRatio)) + 3
+        let neededSourceFrames = Int(ceil(Double(quantum) * nominalRatio * 1.005)) + 3
         let baseTarget = Int(ceil(Double(quantum) * nominalRatio * 1.5)) + 64
         let maxBackoff = Int(sourceRate * 0.030)
         let clampedBackoff = max(0, min(maxBackoff, backoffFrames))
         let desired = max(neededSourceFrames + 32, baseTarget + clampedBackoff)
-        return min(capacityFrames / 2, desired)
+        return min(max(neededSourceFrames, capacityFrames / 2), desired)
     }
 
     /// 将当前边的样本叠加进 Sink 混音总线；当请求断开且淡出至完全静音后返回 `true` 以通知槽位退役。
@@ -145,12 +164,14 @@ struct AudioSinkEdgeReader {
             return disconnecting
         }
         let sourceActive = ring.active.load(ordering: .acquiring)
+        let currentEpoch = ring.epoch.load(ordering: .acquiring)
         let sourceRateRaw = Double(bitPattern: ring.sampleRateBits.load(ordering: .relaxed))
         let sourceRate = (sourceRateRaw.isFinite && sourceRateRaw > 0) ? sourceRateRaw : sinkSampleRate
         let nominalRatio = sourceRate / sinkSampleRate
         let writeSeq = ring.writeSequence.load(ordering: .acquiring)
 
-        let neededSourceFrames = Int(ceil(Double(frames) * nominalRatio)) + 3
+        // 计入最大 +0.5% 漂移伺服步长，避免单次回调末帧游标越过 writeSeq-1 导致三次插值外推尖峰。
+        let neededSourceFrames = Int(ceil(Double(frames) * nominalRatio * 1.005)) + 3
         let targetFill = Self.adaptiveTargetFill(
             frames: frames,
             nominalRatio: nominalRatio,
@@ -160,44 +181,62 @@ struct AudioSinkEdgeReader {
         )
         lastTargetFillFrames = targetFill
 
+        if !hasObservedEpoch || observedEpoch != currentEpoch {
+            observedEpoch = currentEpoch
+            hasObservedEpoch = true
+            // 无论读取器是否经历过上一代，都使用捕获侧发布的边界；已写入的本代新帧仍可立即使用。
+            minResumeWriteSeq = max(minResumeWriteSeq, ring.epochStartWriteSequence.load(ordering: .acquiring))
+            primed = false
+            smoothedFillError = 0
+            // 跨代不能保留上一段声音的衰减尾样本。
+            lastRendered = (0, 0)
+        }
+
         if !sourceActive {
             fadeTailIntoBus(leftBus: leftBus, rightBus: rightBus, frames: frames)
+            minResumeWriteSeq = max(minResumeWriteSeq, writeSeq)
             primed = false
             return disconnecting && edgeGain.current == 0
         }
 
         if !primed {
-            guard writeSeq >= UInt64(neededSourceFrames) else {
+            let freshFrames = writeSeq >= minResumeWriteSeq ? (writeSeq &- minResumeWriteSeq) : 0
+            guard freshFrames >= UInt64(neededSourceFrames) else {
                 if disconnecting {
                     for _ in 0..<frames { _ = edgeGain.advance(toward: 0) }
                     return edgeGain.current == 0
                 }
                 return false
             }
-            let maxSafeAvailable = min(Int(min(writeSeq, UInt64(ring.capacityFrames - 64))), ring.capacityFrames - 64)
+            let safeReserve = min(ring.capacityFrames / 2, SourceRenderState.maxChunkFrames + 64)
+            let maxWindow = max(neededSourceFrames, ring.capacityFrames - safeReserve)
+            let maxSafeAvailable = min(Int(min(freshFrames, UInt64(maxWindow))), maxWindow)
             let backoff = max(neededSourceFrames, min(maxSafeAvailable, targetFill))
-            readCursor = max(0, Double(writeSeq) - Double(backoff))
+            readCursor = max(Double(minResumeWriteSeq), Double(writeSeq) - Double(backoff))
             smoothedFillError = 0
             primed = true
         }
 
         var available = Double(writeSeq) - readCursor
-        let maxCapacityWindow = Double(ring.capacityFrames - 128)
+        // 预留至少一个最大捕获块的安全裕量，避免消费滞后时与生产者 writeBlock 覆写同一环形槽位。
+        let safeReserve = min(ring.capacityFrames / 2, SourceRenderState.maxChunkFrames + 64)
+        let maxCapacityWindow = Double(max(neededSourceFrames + 64, ring.capacityFrames - safeReserve))
         if available > maxCapacityWindow {
-            // 消费者落后超过环形窗口安全裕量时重新对齐到目标水位。
             overrunCount &+= 1
-            readCursor = max(0, Double(writeSeq) - Double(targetFill))
-            available = Double(targetFill)
+            let clampedTarget = max(neededSourceFrames, min(Int(maxCapacityWindow), targetFill))
+            readCursor = max(Double(minResumeWriteSeq), Double(writeSeq) - Double(clampedTarget))
+            available = Double(writeSeq) - readCursor
             smoothedFillError = 0
         }
 
         if available < Double(neededSourceFrames) {
-            // 源应用暂停或回调抖动造成欠载：平滑衰减末样本避免截断爆音，并按步长扩充抖动余量。
+            // 源应用暂停或回调抖动造成欠载：记录当前 writeSeq 作为恢复下界，防止下次预热倒退重读旧样本。
             underrunCount &+= 1
             cleanCallbacksSinceUnderrun = 0
             let maxBackoff = Int(sourceRate * 0.030)
             adaptiveBackoffFrames = min(maxBackoff, adaptiveBackoffFrames + max(64, frames))
             fadeTailIntoBus(leftBus: leftBus, rightBus: rightBus, frames: frames)
+            minResumeWriteSeq = max(minResumeWriteSeq, writeSeq)
             primed = false
             return disconnecting && edgeGain.current == 0
         }
@@ -221,11 +260,12 @@ struct AudioSinkEdgeReader {
 
         for frame in 0..<frames {
             let gain = edgeGain.advance(toward: targetGain)
-            let cursor = max(0, readCursor)
+            let cursor = min(Double(maxIndex), max(0, readCursor))
             let base = min(UInt64(cursor), maxIndex)
-            let fraction = Float(cursor - Double(base))
+            let fraction = min(1, max(0, Float(cursor - Double(base))))
 
-            let i0 = base > 0 ? (base &- 1) : 0
+            // Hermite 的历史采样点也不能跨过恢复下界，否则本代静音仍会混入上一代末帧。
+            let i0 = base > minResumeWriteSeq ? (base &- 1) : minResumeWriteSeq
             let i1 = base
             let i2 = min(base &+ 1, maxIndex)
             let i3 = min(base &+ 2, maxIndex)

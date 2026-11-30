@@ -7,6 +7,8 @@ final class AuxmoDelegate: NSObject, NSApplicationDelegate {
     private var model: AppModel?
     private var startupTask: Task<Void, Never>?
     private var fatalStartupFailure = false
+    private var isSystemPowerOff = false
+    private var powerOffObserver: NSObjectProtocol?
     private let bluetoothPermission = BluetoothPermissionRequest()
     private let audioPermission = AudioCapturePermissionRequest.live
     private let permissionRelaunch = ApplicationRelaunch.live
@@ -15,6 +17,11 @@ final class AuxmoDelegate: NSObject, NSApplicationDelegate {
         self?.model?.shutdownStep() ?? .complete
     }, confirmUncleanExit: { [weak self] message in
         self?.model?.diagnosticEventLog.record(category: "shutdown", message: message)
+        // 系统关机/重启/注销时绝不能弹模态框阻塞 loginwindow；允许在有限清理后立即退出。
+        if self?.isSystemPowerOff == true || Self.isSystemInitiatedQuitEvent() {
+            return true
+        }
+        NSApp.activate(ignoringOtherApps: true)
         let alert = ApplicationTermination.makeFailureAlert(message, language: AppSettings.shared.resolvedLanguage)
         return alert.runModal() == .alertSecondButtonReturn
     }, cancelRestart: { [weak self] in
@@ -22,7 +29,26 @@ final class AuxmoDelegate: NSObject, NSApplicationDelegate {
         self?.permissionRelaunch.cancel()
     }, cancelShutdown: { [weak self] in self?.model?.cancelShutdown() })
 
+    private static func isSystemInitiatedQuitEvent() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              let descriptor = event.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) else {
+            return false
+        }
+        let reason = descriptor.typeCodeValue
+        return reason == OSType(kAEShutDown)
+            || reason == OSType(kAERestart)
+            || reason == OSType(kAELogOut)
+            || reason == OSType(kAEReallyLogOut)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.isSystemPowerOff = true }
+        }
         // 启动时先恢复用户保存的主题，避免设置窗口和菜单栏面板首帧使用系统默认外观。
         AppSettings.shared.applyApplicationAppearance()
         let bluetooth = bluetoothPermission
@@ -105,8 +131,8 @@ final class AuxmoDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func presentAudioPermissionDeniedAndQuit() {
-        // 权限被拒绝后主界面不可用；终止时跳过业务资源清理，避免清理失败把进程留在后台。
-        fatalStartupFailure = true
+        // 仅在主模型尚未初始化的启动失败路径跳过清理；运行中撤权退出仍需释放公开多设备聚合与落盘统计。
+        if model == nil { fatalStartupFailure = true }
         AuxmoUpdateChecker.shared.cancelPendingRestart()
         permissionRelaunch.cancel()
         AudioCapturePermissionAlert.present(language: AppSettings.shared.resolvedLanguage)
@@ -145,6 +171,13 @@ final class AuxmoDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let powerOffObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(powerOffObserver)
+            self.powerOffObserver = nil
+        }
+        // 兜底落盘与关闭蓝牙连接，避免强制或异常退出丢失近期聆听统计。
+        model?.listeningStatistics.persist()
+        model?.headphones.shutdown()
         // 未完整清理的退出已撤销更新意图；只有正常清理完成才会启动替换 helper。
         AuxmoUpdateChecker.shared.launchInstallerIfPending()
     }

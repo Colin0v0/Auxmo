@@ -136,13 +136,14 @@ public enum HAL {
     public static func string(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) throws -> String {
         try retryAfterServerRestart {
             var address = address(selector)
-            var value: CFString = "" as CFString
-            var size = UInt32(MemoryLayout<CFString>.size)
+            var value: Unmanaged<CFString>?
+            var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
             let status = withUnsafeMutablePointer(to: &value) {
                 AudioObjectGetPropertyData(object, &address, 0, nil, &size, $0)
             }
             try check(status, "读取音频名称")
-            return value as String
+            guard let retained = value?.takeRetainedValue() else { return "" }
+            return retained as String
         }
     }
 
@@ -333,7 +334,8 @@ public enum SystemAudio {
                         continue
                     }
                     if attempt == 1 {
-                        if let failure = error as? AudioFailure, failure.status == HAL.badObjectStatus {
+                        if let failure = error as? AudioFailure,
+                           let status = failure.status, HAL.isMissingObjectStatus(status) {
                             // HAL 会长期保留部分已销毁设备；只要它不是当前默认输出，
                             // 就不能让一个不可见的残留对象拖垮整份有效设备快照。
                             if id != requiredDeviceID {
@@ -344,8 +346,9 @@ public enum SystemAudio {
                         }
                         throw error
                     }
-                    // 聚合设备销毁时 HAL 可能短暂保留旧对象；只对明确的 `!obj` 等待一个短窗口。
-                    if let failure = error as? AudioFailure, failure.status == HAL.badObjectStatus {
+                    // 聚合设备销毁时 HAL 可能短暂保留旧对象；只对明确的 `!obj`/`!dev` 等待一个短窗口。
+                    if let failure = error as? AudioFailure,
+                       let status = failure.status, HAL.isMissingObjectStatus(status) {
                         Thread.sleep(forTimeInterval: 0.03)
                     }
                 }

@@ -98,16 +98,16 @@ public struct AudioSinkHardware {
     }
 }
 
-/// 单个输入边槽位：由状态原子字严格划分主线程写入期、音频线程执行期和主线程回收期。
+/// 单个输入边槽位：由单个原子状态字通过 CAS 严格划分主线程写入/重连期、音频线程执行/退役期与回收期，彻底消除淡出退役竞态。
 final class SinkEdgeSlot {
     enum State: UInt8 {
         case empty = 0
         case active = 1
-        case retired = 2
+        case disconnecting = 2
+        case retired = 3
     }
 
     let state = Atomic<UInt8>(State.empty.rawValue)
-    let disconnecting = Atomic<Bool>(false)
     var rawRing: UnsafeMutableRawPointer?
     var reader: AudioSinkEdgeReader
 
@@ -173,12 +173,14 @@ final class SinkRenderState {
         var maxTargetFill: Int = 0
 
         for slot in slots {
-            guard slot.state.load(ordering: .acquiring) == SinkEdgeSlot.State.active.rawValue,
+            let slotState = slot.state.load(ordering: .acquiring)
+            guard slotState == SinkEdgeSlot.State.active.rawValue
+                    || slotState == SinkEdgeSlot.State.disconnecting.rawValue,
                   let rawRing = slot.rawRing else {
                 continue
             }
             let ring = Unmanaged<AudioBroadcastRingBuffer>.fromOpaque(rawRing).takeUnretainedValue()
-            let disconnecting = slot.disconnecting.load(ordering: .acquiring)
+            let disconnecting = slotState == SinkEdgeSlot.State.disconnecting.rawValue
             let finished = slot.reader.mixIntoBus(
                 from: ring,
                 leftBus: leftScratch,
@@ -193,8 +195,13 @@ final class SinkRenderState {
                 maxAbsDriftPPM = slot.reader.lastDriftPPM
             }
             maxTargetFill = max(maxTargetFill, slot.reader.lastTargetFillFrames)
-            if finished {
-                slot.state.store(SinkEdgeSlot.State.retired.rawValue, ordering: .releasing)
+            if disconnecting && finished {
+                // 仅在仍处于 disconnecting 时才通过 CAS 迁移到 retired；若主线程已同步切回 active，绝不覆盖刚恢复的边。
+                _ = slot.state.compareExchange(
+                    expected: SinkEdgeSlot.State.disconnecting.rawValue,
+                    desired: SinkEdgeSlot.State.retired.rawValue,
+                    ordering: .acquiringAndReleasing
+                )
             }
         }
         underrunCount.store(totalUnderruns, ordering: .relaxed)
@@ -244,6 +251,8 @@ let auxmoSinkAudioCallback: AudioDeviceIOProc = { _, _, _, _, output, _, context
     var totalFrames: Int?
     var totalChannels = 0
     for buffer in outs {
+        // 通过 IOProcStreamUsage 关闭的次输出流仍会保留在缓冲列表里，仅 mData 为 nil（或字节数为 0）；必须跳过而非终止主流渲染。
+        guard buffer.mData != nil, buffer.mDataByteSize > 0 else { continue }
         guard buffer.mNumberChannels > 0,
               buffer.mDataByteSize % (4 * buffer.mNumberChannels) == 0 else {
             state.fault.store(true, ordering: .relaxed)
@@ -256,9 +265,12 @@ let auxmoSinkAudioCallback: AudioDeviceIOProc = { _, _, _, _, output, _, context
         }
         totalFrames = count
         totalChannels += Int(buffer.mNumberChannels)
-        guard buffer.mData != nil else { return noErr }
     }
-    guard let frames = totalFrames, (1...32).contains(totalChannels) else {
+    guard let frames = totalFrames else {
+        // 全部输出缓冲均暂为空指针时保持本次静音，不误报布局错误。
+        return noErr
+    }
+    guard (1...32).contains(totalChannels) else {
         state.fault.store(true, ordering: .relaxed)
         return noErr
     }
@@ -272,7 +284,8 @@ let auxmoSinkAudioCallback: AudioDeviceIOProc = { _, _, _, _, output, _, context
 
         var channelCursor = 0
         for buffer in outs {
-            let destination = buffer.mData!.assumingMemoryBound(to: Float.self)
+            guard let rawData = buffer.mData, buffer.mDataByteSize > 0 else { continue }
+            let destination = rawData.assumingMemoryBound(to: Float.self)
             let channels = Int(buffer.mNumberChannels)
             for ch in 0..<channels {
                 let globalChannel = channelCursor + ch
@@ -327,7 +340,6 @@ public final class AudioDeviceSink {
                     slot.rawRing = nil
                 }
                 slot.state.store(SinkEdgeSlot.State.empty.rawValue, ordering: .relaxed)
-                slot.disconnecting.store(false, ordering: .relaxed)
             }
             context?.release()
             context = nil
@@ -376,10 +388,20 @@ public final class AudioDeviceSink {
         guard let state = renderState else { return [] }
         return slotSourceIDs.compactMap { index, sourceID in
             let slot = state.slots[index]
-            guard slot.state.load(ordering: .acquiring) == SinkEdgeSlot.State.active.rawValue,
-                  !slot.disconnecting.load(ordering: .acquiring) else { return nil }
+            guard slot.state.load(ordering: .acquiring) == SinkEdgeSlot.State.active.rawValue else { return nil }
             return sourceID
         }.sorted()
+    }
+
+    public func hasActiveSource(id: String) -> Bool {
+        guard let state = renderState else { return false }
+        return slotSourceIDs.contains { index, sourceID in
+            sourceID == id && state.slots[index].state.load(ordering: .acquiring) == SinkEdgeSlot.State.active.rawValue
+        }
+    }
+
+    public var callbackCount: UInt64 {
+        renderState?.callbacks.load(ordering: .relaxed) ?? 0
     }
 
     public var hasActiveOrFadingSources: Bool {
@@ -399,11 +421,10 @@ public final class AudioDeviceSink {
         var fading: [String] = []
         if let state = renderState {
             for (index, sourceID) in slotSourceIDs {
-                let slot = state.slots[index]
-                guard slot.state.load(ordering: .acquiring) == SinkEdgeSlot.State.active.rawValue else { continue }
-                if slot.disconnecting.load(ordering: .acquiring) {
+                let slotState = state.slots[index].state.load(ordering: .acquiring)
+                if slotState == SinkEdgeSlot.State.disconnecting.rawValue {
                     fading.append(sourceID)
-                } else {
+                } else if slotState == SinkEdgeSlot.State.active.rawValue {
                     active.append(sourceID)
                 }
             }
@@ -434,15 +455,36 @@ public final class AudioDeviceSink {
     /// 物理输出侧支持 1~32 声道 32-bit 浮点线性输出（多声道专业声卡仅向主 L/R 声道输出，其余声道保持静音）。
     public static func validateOutputFormat(_ format: AudioStreamBasicDescription) throws {
         let flags = format.mFormatFlags
+        let nonInterleaved = (flags & kAudioFormatFlagIsNonInterleaved) != 0
+        let expectedBytesPerFrame = nonInterleaved ? 4 : 4 * format.mChannelsPerFrame
         let valid = format.mFormatID == kAudioFormatLinearPCM
             && format.mSampleRate.isFinite
             && format.mSampleRate > 0
             && (1...32).contains(format.mChannelsPerFrame)
             && format.mBitsPerChannel == 32
+            && format.mFramesPerPacket == 1
+            && format.mBytesPerFrame == expectedBytesPerFrame
+            && format.mBytesPerPacket == expectedBytesPerFrame
             && (flags & kAudioFormatFlagIsFloat) != 0
+            && (flags & kAudioFormatFlagIsPacked) != 0
             && (flags & kAudioFormatFlagIsBigEndian) == 0
         guard valid else {
             throw AudioFailure("暂不支持该物理输出设备的音频格式，未启动混音输出")
+        }
+    }
+
+    /// 校验物理输出格式是否仍与启动时一致（支持 1~32 声道，避免专业多声道设备在健康检查时被 2 声道旧逻辑误杀）。
+    public static func requireMatchingOutputFormat(captured: AudioStreamBasicDescription,
+                                                   current: AudioStreamBasicDescription) throws {
+        try validateOutputFormat(captured)
+        try validateOutputFormat(current)
+        let matches = captured.mSampleRate == current.mSampleRate
+            && captured.mChannelsPerFrame == current.mChannelsPerFrame
+            && captured.mFormatFlags == current.mFormatFlags
+            && captured.mBytesPerFrame == current.mBytesPerFrame
+            && captured.mBytesPerPacket == current.mBytesPerPacket
+        guard matches else {
+            throw ApplicationRoutePending(reason: .formatChange)
         }
     }
 
@@ -482,18 +524,61 @@ public final class AudioDeviceSink {
                       ? "屏蔽双工设备输入流" : "绑定主输出流")
     }
 
-    public func startIfNeeded(updatedOutput: AudioOutput? = nil) throws {
-        if let updatedOutput, updatedOutput.uid == output.uid {
-            if !isReleased, updatedOutput.id != output.id {
-                try stop()
-            }
-            output = updatedOutput
+    private func snapshotActiveSourceBindings() -> [(String, AudioBroadcastRingBuffer)] {
+        guard let state = renderState else { return [] }
+        var preserved: [(String, AudioBroadcastRingBuffer)] = []
+        for (index, sourceID) in slotSourceIDs.sorted(by: { $0.key < $1.key }) {
+            let slot = state.slots[index]
+            guard slot.state.load(ordering: .acquiring) == SinkEdgeSlot.State.active.rawValue,
+                  let raw = slot.rawRing else { continue }
+            let ring = Unmanaged<AudioBroadcastRingBuffer>.fromOpaque(raw).takeUnretainedValue()
+            preserved.append((sourceID, ring))
         }
+        return preserved
+    }
+
+    public func startIfNeeded(updatedOutput: AudioOutput? = nil) throws {
+        var preservedBindings: [(String, AudioBroadcastRingBuffer)] = []
+        let targetOutput: AudioOutput
+        if let updatedOutput, updatedOutput.uid == output.uid {
+            targetOutput = updatedOutput
+        } else {
+            targetOutput = output
+        }
+        var needsRestart = false
+        if let cb = callback {
+            // 以实际持有的回调设备为准，而不是提前提交的新身份；registered 阶段也可能还持有旧句柄。
+            needsRestart = cb.deviceID != targetOutput.id
+            if !needsRestart {
+                let currentFormat = try hardware.outputFormat(targetOutput.id)
+                do {
+                    try Self.requireMatchingOutputFormat(captured: cb.format, current: currentFormat)
+                } catch let pending as ApplicationRoutePending where pending.reason == .formatChange {
+                    needsRestart = true
+                }
+                if cb.renderState.fault.load(ordering: .relaxed) {
+                    needsRestart = true
+                }
+                if isRunning, !cb.renderState.outputEnabled.load(ordering: .acquiring) {
+                    needsRestart = true
+                }
+            }
+        }
+        if needsRestart {
+            preservedBindings = snapshotActiveSourceBindings()
+            // 停止或注销失败时仍保留旧身份与边，下一次必须继续清理旧回调，不能误判迁移成功。
+            try stop()
+        }
+        output = targetOutput
         if isRunning { return }
         if case .registered(let existing) = stage {
+            try hardware.configureStreamUsage(existing.deviceID, existing.ioProc)
             existing.renderState.outputEnabled.store(true, ordering: .releasing)
             try HAL.check(hardware.startIO(existing.deviceID, existing.ioProc), "启动物理输出回调")
             stage = .running(existing)
+            for (sourceID, ring) in preservedBindings {
+                try attachSource(id: sourceID, ring: ring)
+            }
             return
         }
         try hardware.validateOutput(output)
@@ -507,6 +592,9 @@ public final class AudioDeviceSink {
             try hardware.configureStreamUsage(output.id, cb.ioProc)
             try HAL.check(hardware.startIO(output.id, cb.ioProc), "启动物理输出回调")
             stage = .running(cb)
+            for (sourceID, ring) in preservedBindings {
+                try attachSource(id: sourceID, ring: ring)
+            }
         } catch {
             do { try stop() }
             catch let cleanupError {
@@ -522,19 +610,33 @@ public final class AudioDeviceSink {
         guard let state = renderState else {
             throw AudioFailure("物理输出尚未启动，无法接入应用音频流")
         }
-        // 若该 Source 同一实例仍在活跃或正在淡出，若是同一个环形缓冲可直接恢复淡入；若换了新缓冲则旧槽继续淡出、另开新槽交叉淡化。
-        for (index, existingID) in slotSourceIDs where existingID == id {
+        // 使用单原子状态字的 CAS 恢复淡出边；若实时线程已抢先将其标为 retired，则正常回收并分配新槽位，杜绝恢复后边消失竞态。
+        for (index, existingID) in Array(slotSourceIDs) where existingID == id {
             let slot = state.slots[index]
-            if slot.state.load(ordering: .acquiring) == SinkEdgeSlot.State.active.rawValue,
-               let raw = slot.rawRing {
-                let currentRing = Unmanaged<AudioBroadcastRingBuffer>.fromOpaque(raw).takeUnretainedValue()
-                if currentRing === ring {
-                    slot.disconnecting.store(false, ordering: .releasing)
+            let currentState = slot.state.load(ordering: .acquiring)
+            guard let raw = slot.rawRing else { continue }
+            let currentRing = Unmanaged<AudioBroadcastRingBuffer>.fromOpaque(raw).takeUnretainedValue()
+            if currentRing === ring {
+                if currentState == SinkEdgeSlot.State.active.rawValue {
                     return
                 }
-                slot.disconnecting.store(true, ordering: .releasing)
+                if currentState == SinkEdgeSlot.State.disconnecting.rawValue {
+                    let (exchanged, _) = slot.state.compareExchange(
+                        expected: SinkEdgeSlot.State.disconnecting.rawValue,
+                        desired: SinkEdgeSlot.State.active.rawValue,
+                        ordering: .acquiringAndReleasing
+                    )
+                    if exchanged { return }
+                }
+            } else if currentState == SinkEdgeSlot.State.active.rawValue {
+                _ = slot.state.compareExchange(
+                    expected: SinkEdgeSlot.State.active.rawValue,
+                    desired: SinkEdgeSlot.State.disconnecting.rawValue,
+                    ordering: .acquiringAndReleasing
+                )
             }
         }
+        reclaimRetiredSlots()
 
         guard let freeIndex = state.slots.indices.first(where: {
             slotSourceIDs[$0] == nil
@@ -546,20 +648,21 @@ public final class AudioDeviceSink {
         let slot = state.slots[freeIndex]
         slot.rawRing = Unmanaged.passRetained(ring).toOpaque()
         slot.reader.reset(sinkSampleRate: state.sampleRate, initialGain: 0)
-        slot.disconnecting.store(false, ordering: .relaxed)
         slotSourceIDs[freeIndex] = id
         slot.state.store(SinkEdgeSlot.State.active.rawValue, ordering: .releasing)
     }
 
-    /// 请求平滑断开某个 App Source 的输入边（由实时回调完成 20ms 淡出后再标记退役）。
+    /// 请求平滑断开某个 App Source 的输入边（由实时回调完成 20ms 淡出后再通过 CAS 标记退役）。
     public func detachSource(id: String) {
         reclaimRetiredSlots()
         guard let state = renderState else { return }
         for (index, existingID) in slotSourceIDs where existingID == id {
             let slot = state.slots[index]
-            if slot.state.load(ordering: .acquiring) == SinkEdgeSlot.State.active.rawValue {
-                slot.disconnecting.store(true, ordering: .releasing)
-            }
+            _ = slot.state.compareExchange(
+                expected: SinkEdgeSlot.State.active.rawValue,
+                desired: SinkEdgeSlot.State.disconnecting.rawValue,
+                ordering: .acquiringAndReleasing
+            )
         }
     }
 
@@ -576,7 +679,6 @@ public final class AudioDeviceSink {
                     Unmanaged<AudioBroadcastRingBuffer>.fromOpaque(raw).release()
                     slot.rawRing = nil
                 }
-                slot.disconnecting.store(false, ordering: .relaxed)
                 slot.state.store(SinkEdgeSlot.State.empty.rawValue, ordering: .releasing)
                 slotSourceIDs.removeValue(forKey: index)
             }
@@ -591,7 +693,7 @@ public final class AudioDeviceSink {
             throw AudioFailure("物理输出未处于活动状态")
         }
         let actual = try hardware.outputFormat(cb.deviceID)
-        try ProcessAudioSession.requireMatchingPCM(captured: cb.format, current: actual)
+        try Self.requireMatchingOutputFormat(captured: cb.format, current: actual)
         if cb.renderState.fault.load(ordering: .relaxed) {
             throw AudioFailure("物理输出实时缓冲布局不匹配，已停止混音输出")
         }

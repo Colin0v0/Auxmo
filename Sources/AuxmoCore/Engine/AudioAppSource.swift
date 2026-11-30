@@ -129,7 +129,7 @@ final class SourceRenderState {
         self.mode = mode
         self.ringBuffer = ringBuffer
         self.ringBuffer.setSampleRate(sampleRate)
-        self.ringBuffer.setActive(mode == .mixing)
+        self.ringBuffer.setActive(false)
         self.ramp = GainRamp(sampleRate: sampleRate, initial: initialGain)
         self.silenceRamp = GainRamp(sampleRate: sampleRate, initial: initialGain == 0 ? 0 : 1)
         self.effects = AppAudioEffectDSP(sampleRate: sampleRate)
@@ -249,7 +249,7 @@ let auxmoSourceCaptureCallback: AudioDeviceIOProc = { _, _, input, _, output, _,
             }
 
             if renderedLeft.isFinite { peak = max(peak, abs(renderedLeft)) }
-            if totalChannels > 1, renderedRight.isFinite { peak = max(peak, abs(renderedRight)) }
+            if renderedRight.isFinite { peak = max(peak, abs(renderedRight)) }
             state.scratchStereo[localFrame * 2] = renderedLeft
             state.scratchStereo[localFrame * 2 + 1] = renderedRight
         }
@@ -460,6 +460,7 @@ public final class AudioAppSource {
         let cb = try Callback(deviceID: deviceID, state: state, format: format, createIO: hardware.createIO)
         capture = .registered(cb)
         try HAL.check(hardware.startIO(deviceID, cb.ioProc), "启动应用捕获处理")
+        ringBuffer.markCaptureStarted(active: mode == .mixing)
         capture = .running(cb)
     }
 

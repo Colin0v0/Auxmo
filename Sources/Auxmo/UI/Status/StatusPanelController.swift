@@ -422,12 +422,29 @@ extension StatusPanelController: NSWindowDelegate {
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
         if notification.object as? NSWindow === popup, popupPresented,
-           !popup.isVisible || NSApp.isHidden { hidePopup() }
+           !popup.isVisible || NSApp.isHidden || !popup.occlusionState.contains(.visible) {
+            hidePopup()
+        }
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        if notification.object as? NSWindow === mainWindow {
+            model.setMeteringVisible(false, for: .controlWindow)
+            model.setInputControlsVisible(false, for: .controlWindow)
+        }
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        if notification.object as? NSWindow === mainWindow {
+            model.setMeteringVisible(true, for: .controlWindow)
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
         if notification.object as? NSWindow === popup { hidePopup(); return }
         if notification.object as? NSWindow === mainWindow {
+            model.setMeteringVisible(false, for: .controlWindow)
+            model.setInputControlsVisible(false, for: .controlWindow)
             AuxmoUpdateChecker.shared.resetSettingsPresentation()
             mainWindow?.orderOut(nil)
             // 关闭详情窗口不退出 Auxmo；退回 .accessory 移除 Dock 图标，同时不剥夺独立音效窗焦点。
