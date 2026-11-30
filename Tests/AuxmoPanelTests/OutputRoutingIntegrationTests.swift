@@ -1325,12 +1325,12 @@ struct OutputRoutingIntegrationTests {
         #expect(model.effectiveApplicationAudioRoute(for: browser.id) == .custom(deviceUIDs: ["speaker"]))
 
         model.stopSimultaneousOutput()
-        // 退出多设备输出后，物理扬声器仍在线：引擎无缝保留该应用的独立物理输出，不再因退出聚合而断声。
-        #expect(model.applicationAudioRoutingEnabled)
-        #expect(model.isIndependentApplicationRoutingMode)
+        // 退出多设备模式后不再授权独立物理路由，保留选择并安全暂停，重新进入模式后恢复。
+        #expect(!model.applicationAudioRoutingEnabled)
         #expect(model.applicationAudioRoute(for: browser.id) == .custom(deviceUIDs: ["speaker"]))
-        #expect(model.sessions[browser.id]?.isActive == true)
-        #expect(audio.sessions.last { $0.group.bundleID == "test.browser" }?.playbackUIDs == ["speaker"])
+        #expect(model.effectiveApplicationAudioRoute(for: browser.id) == .waitingForDevices)
+        #expect(model.sessions[browser.id]?.isActive == false)
+        #expect(model.sessions[browser.id]?.isSuspendedForOutputChange == true)
 
         #expect(model.startSimultaneousOutput(["speaker", "headphone"]))
         #expect(model.effectiveApplicationAudioRoute(for: browser.id) == .custom(deviceUIDs: ["speaker"]))

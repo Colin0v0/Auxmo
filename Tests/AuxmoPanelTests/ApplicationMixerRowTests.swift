@@ -70,7 +70,7 @@ struct ApplicationMixerRowTests {
         try png.write(to: URL(fileURLWithPath: "/tmp/auxmo-application-row-hover-light.png"))
     }
 
-    @Test @MainActor func independentRoutingMenuUsesFollowSystemDefaultAndAllowsOneClickDeviceSelection() throws {
+    @Test @MainActor func multiOutputRouteMenuUsesAllOutputsAndGroupMemberSelection() throws {
         let speaker = AudioOutput(id: 1, uid: "speaker", name: "Speakers",
                                   transport: kAudioDeviceTransportTypeBuiltIn)
         let headphones = AudioOutput(id: 2, uid: "headphones", name: "AirPods",
@@ -90,7 +90,7 @@ struct ApplicationMixerRowTests {
             applyConfiguration: {},
             stopManaging: {},
             routingEnabled: true,
-            independentRouting: true,
+            routingModeEnabled: true,
             audioRoute: .allOutputs,
             routeOutputs: [speaker, headphones],
             toggleRouteOutput: { toggled.append($0) }
@@ -109,14 +109,26 @@ struct ApplicationMixerRowTests {
         }
         let branch = try #require(controls(host).first { $0.makeMenu != nil })
         let menu = try #require(branch.makeMenu?())
-        #expect(menu.items.first?.title == "Follow System Output (Default)")
+        #expect(menu.items.first?.title == "All Outputs (Default)")
         #expect(menu.items.first?.state == .on)
         let deviceItems = menu.items.filter { $0.title == "Speakers" || $0.title == "AirPods" }
         #expect(deviceItems.count == 2)
-        #expect(deviceItems.allSatisfy { $0.state == .off && $0.isEnabled })
+        #expect(deviceItems.allSatisfy { $0.state == .on && $0.isEnabled })
         let airpods = try #require(deviceItems.first { $0.title == "AirPods" })
         _ = airpods.target?.perform(airpods.action, with: airpods)
         #expect(toggled == ["headphones"])
+    }
+
+    @Test @MainActor func normalModeHidesRoutingEvenWhenACustomSelectionWasSaved() throws {
+        // 普通模式不因两台设备在线或保存了旧选择而露出分叉按钮；辅助渲染会校验按钮数与菜单数。
+        let outputs = [
+            AudioOutput(id: 1, uid: "speaker", name: "扬声器", transport: kAudioDeviceTransportTypeBuiltIn),
+            AudioOutput(id: 2, uid: "headphones", name: "耳机", transport: kAudioDeviceTransportTypeBluetooth)
+        ]
+        for route in [AppAudioRoute.allOutputs, .custom(deviceUIDs: ["headphones"])] {
+            _ = try renderRow(state: ApplicationMixState(), level: 0.4,
+                              routingEnabled: false, audioRoute: route, routeOutputs: outputs)
+        }
     }
 
     @Test @MainActor func effectRowOpensAWindowInsteadOfPresentingAPopover() throws {

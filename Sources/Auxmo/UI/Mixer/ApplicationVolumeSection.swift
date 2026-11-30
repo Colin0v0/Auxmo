@@ -90,7 +90,7 @@ struct ApplicationVolumeSection: View {
                                 openApplicationAudioEffects(app.id, app.label, app.applicationURL)
                             },
                             routingEnabled: routingEnabled,
-                            independentRouting: model.isIndependentApplicationRoutingMode,
+                            routingModeEnabled: model.outputRouting.isSimultaneous,
                             audioRoute: model.applicationAudioRoute(for: app.id),
                             routePaused: model.applicationRoutePlaybackPaused(for: app.id),
                             routeOutputs: model.availableApplicationRouteOutputs,

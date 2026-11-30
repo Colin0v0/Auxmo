@@ -191,42 +191,38 @@ struct CustomRouteSafetyTests {
         #expect(session.stopCount == 0)
     }
 
-    @Test func independentRoutingRoutesSingleAppWithoutSimultaneousOutputAndPausesOnDisconnect() throws {
+    @Test func appRoutingRequiresMultiOutputModeAndStopsOutsideTheGroup() throws {
         let fixture = try Fixture()
         defer { fixture.close() }
         let model = fixture.model
 
-        #expect(model.applicationAudioRoutingEnabled)
-        #expect(model.isIndependentApplicationRoutingMode)
-        #expect(fixture.hardware.created.isEmpty)
-
-        // 普通单输出模式下一步勾选耳机即可直接独立路由，不创建任何公开系统聚合设备。
+        // 三台物理设备在线仍属于普通模式，不能创建独立应用路由。
+        #expect(!model.applicationAudioRoutingEnabled)
+        #expect(model.availableApplicationRouteOutputs.isEmpty)
         model.toggleApplicationAudioRouteDevice("headphone", for: fixture.id)
-        #expect(fixture.hardware.created.isEmpty)
-        #expect(model.applicationAudioRoute(for: fixture.id) == .custom(deviceUIDs: ["headphone"]))
+        #expect(model.applicationAudioRoute(for: fixture.id) == .allOutputs)
+        model.setApplicationAudioRoute(.custom(deviceUIDs: ["headphone"]), for: fixture.id)
+        #expect(model.applicationAudioRoute(for: fixture.id) == .allOutputs)
+        #expect(model.sessions[fixture.id] == nil)
+
+        #expect(model.startSimultaneousOutput(["speaker", "headphone"]))
+        #expect(model.applicationAudioRoutingEnabled)
+        #expect(Set(model.availableApplicationRouteOutputs.map(\.uid)) == ["speaker", "headphone"])
+        model.setApplicationAudioRoute(.custom(deviceUIDs: ["headphone"]), for: fixture.id)
         let session = try #require(model.sessions[fixture.id] as? MemoryAudioSession)
-        #expect(session.isActive)
-        #expect(session.playbackUIDs == ["headphone"])
-        #expect(model.routeExplanation(for: fixture.id)?.disposition == .routed)
-        #expect(model.routeExplanation(for: fixture.id)?.activeSinkUIDs == ["headphone"])
+        #expect(session.isActive && session.playbackUIDs == ["headphone"])
 
-        // 再勾选 USB 即可通过引擎同时分发到多台物理输出，依然无需系统聚合。
-        model.toggleApplicationAudioRouteDevice("usb", for: fixture.id)
-        #expect(fixture.hardware.created.isEmpty)
-        #expect(Set(session.playbackUIDs) == Set(["headphone", "usb"]))
-
-        // 目标设备全部离线时保持静音等待，绝不泄漏到默认扬声器。
-        fixture.hardware.offline.formUnion([2, 3])
-        model.refresh()
-        #expect(!session.isActive && session.isSuspendedForOutputChange)
+        model.stopSimultaneousOutput()
+        #expect(!model.applicationAudioRoutingEnabled)
+        #expect(model.availableApplicationRouteOutputs.isEmpty)
+        #expect(model.applicationAudioRoute(for: fixture.id) == .custom(deviceUIDs: ["headphone"]))
+        // 沿用既有安全语义：退出模式保留选择并暂停，不隐藏按钮后继续向耳机独立重放，也不自动改到扬声器。
         #expect(model.effectiveApplicationAudioRoute(for: fixture.id) == .waitingForDevices)
+        #expect(!session.isActive && session.isSuspendedForOutputChange)
         #expect(model.routeExplanation(for: fixture.id)?.disposition == .pausedWaitingForDevices)
 
-        // 耳机重新上线后自动恢复到耳机。
-        fixture.hardware.offline.remove(2)
-        model.refresh()
+        #expect(model.startSimultaneousOutput(["speaker", "headphone"]))
         #expect(session.isActive && session.playbackUIDs == ["headphone"])
-        #expect(session.stopCount == 0)
     }
 
     @MainActor private final class Fixture {
@@ -262,7 +258,7 @@ struct CustomRoutePresentationTests {
             levelSource: ApplicationLevelSource(), metersVisible: false, awaitingStream: false,
             status: "所选输出不可用，已暂停播放", toggleMute: {}, setGain: { _ in }, retryMeter: {},
             applyConfiguration: {}, stopManaging: {}, routingEnabled: false,
-            audioRoute: .custom(deviceUIDs: ["headphone"]), routePaused: true)
+            routingModeEnabled: true, audioRoute: .custom(deviceUIDs: ["headphone"]), routePaused: true)
             .font(PanelStyle.bodyFont).frame(width: PanelMetrics.width)
             .environment(\.appLanguage, .english).background(PanelStyle.canvas)
         let host = NSHostingView(rootView: row)
