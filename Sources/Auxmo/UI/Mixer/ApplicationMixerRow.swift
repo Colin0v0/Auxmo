@@ -12,7 +12,7 @@ struct ApplicationMixerRow: View {
     let effectsAvailable: Bool
     let audioEffect: AppAudioEffectSettings
     let routingEnabled: Bool
-    let independentRouting: Bool
+    let routingModeEnabled: Bool
     let audioRoute: AppAudioRoute?
     let routePaused: Bool
     let routeOutputs: [AudioOutput]
@@ -44,7 +44,7 @@ struct ApplicationMixerRow: View {
          updateAudioEffect: @escaping (AppAudioEffectSettings) -> Void = { _ in },
          openApplicationAudioEffects: @escaping () -> Void = {},
          routingEnabled: Bool = false,
-         independentRouting: Bool = false,
+         routingModeEnabled: Bool = false,
          audioRoute: AppAudioRoute? = .allOutputs,
          routePaused: Bool = false,
          routeOutputs: [AudioOutput] = [],
@@ -63,7 +63,7 @@ struct ApplicationMixerRow: View {
         self.effectsAvailable = effectsAvailable
         self.audioEffect = audioEffect
         self.routingEnabled = routingEnabled
-        self.independentRouting = independentRouting
+        self.routingModeEnabled = routingModeEnabled
         self.audioRoute = audioRoute
         self.routePaused = routePaused
         self.routeOutputs = routeOutputs
@@ -122,7 +122,7 @@ struct ApplicationMixerRow: View {
             if effectsAvailable {
                 effectButton
             }
-            if routingEnabled || audioRoute?.isCustom == true {
+            if showsRoutingControl {
                 routingButton
             }
         }
@@ -168,8 +168,13 @@ struct ApplicationMixerRow: View {
         }
     }
 
+    /// 多设备模式内仍保留离线自定义路由的恢复入口；退出模式后连同预留宽度一起移除。
+    private var showsRoutingControl: Bool {
+        (routingModeEnabled || routingEnabled) && (routingEnabled || audioRoute?.isCustom == true)
+    }
+
     private var trailingControlCount: Int {
-        (effectsAvailable ? 1 : 0) + ((routingEnabled || audioRoute?.isCustom == true) ? 1 : 0)
+        (effectsAvailable ? 1 : 0) + (showsRoutingControl ? 1 : 0)
     }
 
     private var effectiveMuted: Bool {
@@ -275,8 +280,7 @@ struct ApplicationMixerRow: View {
         guard let audioRoute else { return L10n.text("应用路由配置无法读取，请检查本地设置", language: language) }
         if routePaused { return L10n.text("所选输出不可用，已暂停播放", language: language) }
         guard audioRoute.isCustom else {
-            return L10n.text(independentRouting ? "跟随系统输出（默认）" : "全部输出：自动包含新增设备",
-                             language: language)
+            return L10n.text("全部输出：自动包含新增设备", language: language)
         }
         let names = routeOutputs
             .filter { audioRoute.customDeviceUIDs.contains($0.uid) }
@@ -288,7 +292,7 @@ struct ApplicationMixerRow: View {
                            arguments: [names.joined(separator: language == .english ? ", " : "、")])
     }
 
-    /// 菜单保留默认路由与单个物理设备选择；普通模式下点击任一设备即一步独立路由至该设备。
+    /// 菜单仅在多设备模式内提供全部组成员与自定义成员选择。
     private func routeMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -298,27 +302,21 @@ struct ApplicationMixerRow: View {
             menu.addItem(unavailable)
             return menu
         }
-        let defaultTitle = independentRouting ? "跟随系统输出（默认）" : "全部输出（默认）"
+        let defaultTitle = "全部输出（默认）"
         let allOutputs = PanelActionMenuItem(title: L10n.text(defaultTitle, language: language)) {
             setAudioRoute(.allOutputs)
         }
         allOutputs.state = audioRoute == .allOutputs ? .on : .off
-        // 多设备组的“全部输出”可能包含隐藏成员；普通模式恢复系统默认输出不受其他隐藏设备阻碍。
-        if independentRouting {
-            allOutputs.isEnabled = true
-        } else {
-            allOutputs.isEnabled = hiddenOutputUIDs.map { hidden in
-                Set(routeOutputs.map(\.uid)).isDisjoint(with: hidden)
-            } == true
-        }
+        // 不绕过成员的隐藏状态扩大输出范围。
+        allOutputs.isEnabled = hiddenOutputUIDs.map { hidden in
+            Set(routeOutputs.map(\.uid)).isDisjoint(with: hidden)
+        } == true
         menu.addItem(allOutputs)
 
         let activeUIDs = Set(routeOutputs.map(\.uid))
         let selectedActiveUIDs: Set<String>
         if audioRoute.isCustom {
             selectedActiveUIDs = audioRoute.customDeviceUIDs.intersection(activeUIDs)
-        } else if independentRouting {
-            selectedActiveUIDs = []
         } else {
             selectedActiveUIDs = activeUIDs
         }
@@ -335,9 +333,9 @@ struct ApplicationMixerRow: View {
             }
             let isSelected = selectedActiveUIDs.contains(output.uid)
             item.state = isSelected ? .on : .off
-            // 最后一个保存的目标不能取消；普通默认态下任一在线设备都可一键选中。
+            // 最后一个保存的目标不能取消；离线目标仍保留在持久化选择内。
             let selectedCount = audioRoute.isCustom ? audioRoute.customDeviceUIDs.count : selectedActiveUIDs.count
-            let locksLastSelected = (audioRoute.isCustom || !independentRouting) && isSelected && selectedCount == 1
+            let locksLastSelected = isSelected && selectedCount == 1
             item.isEnabled = hiddenOutputUIDs != nil && !hidden && routingEnabled && !locksLastSelected
             menu.addItem(item)
         }

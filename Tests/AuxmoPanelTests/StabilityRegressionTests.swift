@@ -37,13 +37,14 @@ struct StabilityRegressionTests {
         fixture.audio.additionalRows = [browserRow]
         model.refresh()
 
-        // Music 触发真实处理失败；Chrome 仅设置自定义独立路由（未手动调音量，managed == false）。
+        #expect(model.startSimultaneousOutput(["speaker", "headphone"]))
+        // Music 触发真实处理失败；Chrome 仅设置组内自定义路由（未手动调音量，managed == false）。
         fixture.audio.startError = AudioFailure("existing DSP failure")
         model.setApplicationGain(0.6, for: fixture.id)
         #expect(model.mixStates[fixture.id]?.failure == "existing DSP failure")
         fixture.audio.startError = nil
 
-        model.toggleApplicationAudioRouteDevice("headphone", for: browserID)
+        model.setApplicationAudioRoute(.custom(deviceUIDs: ["headphone"]), for: browserID)
         let browserSession = try #require(model.sessions[browserID] as? MemoryAudioSession)
         #expect(browserSession.isActive && browserSession.playbackUIDs == ["headphone"])
         #expect(model.mixStates[browserID]?.managed == false)

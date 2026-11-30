@@ -1003,9 +1003,8 @@ final class AppModel: ObservableObject {
         let configured = outputRouting.configured?.memberUIDs
             ?? outputRouting.confirmed?.intent.memberUIDs
             ?? []
-        let routingPolicy: AudioRouteRoutingPolicy = outputRouting.isSimultaneous
-            ? .authorizedGroupOnly
-            : .independentPhysicalOutputs
+        // 产品入口只授权多设备组内路由，不因普通模式下连接了多台设备而扩大范围。
+        let routingPolicy: AudioRouteRoutingPolicy = .authorizedGroupOnly
         let aliveUIDs = Set(alivePhysicalOutputs.map(\.uid))
         let offlinePhysicalUIDs = Set((audio?.outputs ?? [])
             .filter { !$0.isAggregate && !aliveUIDs.contains($0.uid) }
@@ -1595,7 +1594,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 生成单应用的实际播放路由：多设备模式走组内成员子集，普通单输出模式由 AuxmoAudioEngine 直接分发到所选物理设备。
+    /// 单应用自定义路由只使用多设备组内成员；普通模式不建立独立物理输出链。
     private func applicationPlaybackRoute(for output: AudioOutput,
                                           appID: String) throws -> ApplicationPlaybackRoute? {
         let effective = effectiveApplicationAudioRoute(for: appID)
@@ -1629,13 +1628,8 @@ final class AppModel: ObservableObject {
         switch effective {
         case .allOutputs:
             return nil
-        case .custom(let targetUIDs):
-            let playbackOutputs = alivePhysicalOutputs.filter { targetUIDs.contains($0.uid) }
-            guard !playbackOutputs.isEmpty else {
-                throw AudioFailure("应用自定义路由的所选设备当前不可用")
-            }
-            return try ApplicationPlaybackRoute(independentSource: output,
-                                                playbackOutputs: playbackOutputs)
+        case .custom:
+            throw AudioFailure("应用路由仅在多设备输出模式下可用")
         case .waitingForDevices:
             throw AudioFailure("所选输出不可用，已暂停播放")
         case .configurationUnavailable:
