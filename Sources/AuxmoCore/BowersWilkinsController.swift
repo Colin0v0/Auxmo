@@ -286,6 +286,21 @@ public final class BowersWilkinsController: NSObject, ObservableObject {
                 closingConnection = true
                 phase = .disconnecting
                 central.cancelPeripheralConnection(peripheral)
+                // 休眠期间 CoreBluetooth 可能丢失 didDisconnectPeripheral；3 秒兜底回收句柄避免永久卡死在 disconnecting。
+                let token = ObjectIdentifier(peripheral)
+                deadlineGeneration &+= 1
+                let gen = deadlineGeneration
+                deadline = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.deadlineGeneration == gen,
+                              self.closingConnection,
+                              let current = self.peripheral, ObjectIdentifier(current) == token else { return }
+                        current.delegate = nil
+                        self.peripheral = nil
+                        self.closingConnection = false
+                        self.phase = .idle
+                    }
+                }
             }
         } else { closingConnection = false; phase = .idle }
     }

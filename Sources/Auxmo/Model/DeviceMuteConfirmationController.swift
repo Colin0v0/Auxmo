@@ -1,10 +1,22 @@
 import Foundation
+import AuxmoCore
 
-/// 等待同一设备的静音读回，只观察、不重复写入；每个设备的新操作撤销旧确认。
+/// 等待同一设备的静音读回，只观察、不重复写入；按设备 UID 建键避免句柄重排时旧任务误报失败。
 @MainActor
 final class DeviceMuteConfirmationController {
     enum Direction: Hashable { case input, output }
-    struct Key: Hashable { let direction: Direction; let id: UInt32 }
+    struct Key: Hashable {
+        let direction: Direction
+        let uid: String
+        init(direction: Direction, uid: String) {
+            self.direction = direction
+            self.uid = uid
+        }
+        init(direction: Direction, id: UInt32) {
+            self.direction = direction
+            self.uid = "id:\(id)"
+        }
+    }
     private struct Pending { let token: UUID; let task: Task<Void, Never> }
     private var tasks: [Key: Pending] = [:]
 
@@ -33,6 +45,9 @@ final class DeviceMuteConfirmationController {
                         finish(nil)
                         return
                     }
+                } catch is AudioSnapshotPending {
+                    // 瞬态 HAL 枚举未收敛不提前终止确认，继续等待剩余重试窗口。
+                    continue
                 } catch {
                     self.tasks.removeValue(forKey: key)
                     finish(error.localizedDescription)

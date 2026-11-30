@@ -200,7 +200,10 @@ public final class HeadphoneController: ObservableObject {
 
     public func outputUnavailable() {
         appleWearState = .unknown
-        updateOutput(nil)
+        // 不能调用 updateOutput(nil)，否则会误清失败锁存与抑制态，导致不兼容耳机反复触发重连风暴。
+        output = nil
+        family = nil
+        capabilities = .none
         bowersWilkins.outputUnavailable()
         classicPolicy.observe(.unavailable)
         cancelAppleOperation()
@@ -218,6 +221,7 @@ public final class HeadphoneController: ObservableObject {
 
     public func resume() {
         suspended = false
+        appleNeedsRetry = false
         bowersWilkins.resume()
         classicPolicy.radioOrWakeRecovered()
     }

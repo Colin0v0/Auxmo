@@ -149,6 +149,10 @@ public final class OutputRoutingController {
     private var preemption = OutputPreemptionGuard()
     /// 抢占提示只对触发它的那台设备有效；用户换到其他设备后不再显示旧提示。
     private var warningDeviceUID: String?
+    /// 熄屏前正在使用的显示器输出（HDMI/DisplayPort），亮屏回归时允许无感接回。
+    private var expectedScreenWakeOutputUID: String?
+    /// 亮屏后的豁免仅在一次硬件确认窗口内有效；熄屏本身可以持续任意长时间。
+    private var expectedScreenWakeDeadline: Date?
     private var step: Step?
 
     public init(hardware: MultiOutputHardware, confirmationTimeout: TimeInterval = 3) {
@@ -174,6 +178,11 @@ public final class OutputRoutingController {
     /// 同一条切换链同时处理显式勾选和已选成员的上下线；自动调整不覆盖用户原始勾选。
     private func performRequest(_ intent: OutputRoutingIntent, at now: Date,
                                 updatesConfiguration: Bool) {
+        // 用户的新选择立即终止旧亮屏周期的授权，即使本次选择仍需排队，也不能沿用旧豁免。
+        if updatesConfiguration {
+            expectedScreenWakeOutputUID = nil
+            expectedScreenWakeDeadline = nil
+        }
         // 新的明确选择撤销尚未确认的自动保护等待，但不撤销已经写出的静音，也不替用户取消静音。
         if updatesConfiguration, let pending = pendingOutputProtection {
             pendingOutputProtection = nil
@@ -211,6 +220,7 @@ public final class OutputRoutingController {
             }
             resources.beginExplicitChange()
             externalReleaseDeadline = nil
+            externalAdoptionDeadline = nil
             routeValidationDeadline = nil
             routeHandleSettleDeadline = nil
             preemption.reset()
@@ -228,7 +238,9 @@ public final class OutputRoutingController {
             let systemID = try hardware.selectedSystemOutputID()
             let systemOutput = snapshot.outputs.first { $0.id == systemID }
             if resources.route != nil || selected?.isAggregate == true || systemOutput?.isAggregate == true {
-                let departure = try member(intent.memberUIDs[0], in: snapshot)
+                let departure = intent.isSimultaneous
+                    ? try member(intent.memberUIDs[0], in: snapshot)
+                    : try singleOutput(intent.memberUIDs[0], in: snapshot)
                 step = .departure(departure)
                 deadline = now.addingTimeInterval(confirmationTimeout)
                 try hardware.select(departure.id)
@@ -241,8 +253,49 @@ public final class OutputRoutingController {
         } catch { failReadingActual(error, at: now) }
     }
 
+    /// 系统即将休眠时冻结正在等待的路由切换期限，防止唤醒后把整段休眠时长误算作硬件响应超时。
+    public func suspendForSystemSleep() {
+        deadline = nil
+        observationDeadline = nil
+        externalAdoptionDeadline = nil
+        externalReleaseDeadline = nil
+        routeValidationDeadline = nil
+        routeHandleSettleDeadline = nil
+        preemption.reset()
+    }
+
+    /// 系统唤醒后为被休眠打断的在途事务重新授予完整的硬件确认窗口。
+    public func resumeFromSystemSleep(at now: Date = Date()) {
+        if state.phase.isBusy, step != nil {
+            deadline = now.addingTimeInterval(confirmationTimeout)
+        }
+        if let pending = pendingOutputProtection {
+            let until = now.addingTimeInterval(confirmationTimeout)
+            pendingOutputProtection = PendingOutputProtection(output: pending.output,
+                                                              resumePhase: pending.resumePhase,
+                                                              deadline: until)
+            deadline = until
+        }
+    }
+
+    /// 屏幕熄屏后显示器 HDMI/DP 音频回退到内置扬声器，亮屏回归时允许原显示器直接接回而不触发抢占或意外静音。
+    public func noteExpectedScreenWakeOutput(_ uid: String?) {
+        expectedScreenWakeOutputUID = uid
+        expectedScreenWakeDeadline = nil
+    }
+
+    /// 亮屏时启动有限的回归观察窗口，不允许旧显示器在很久以后凭历史记录绕过意外输出保护。
+    public func beginScreenWakeObservation(at now: Date = Date()) {
+        guard expectedScreenWakeOutputUID != nil else { return }
+        expectedScreenWakeDeadline = now.addingTimeInterval(confirmationTimeout)
+    }
+
     /// 监听与周期刷新都只观察同一阶段；迟到的旧路由通知不能确认新的目标。
     public func observe(_ snapshot: SystemAudioSnapshot, at now: Date = Date()) {
+        if let until = expectedScreenWakeDeadline, now >= until {
+            expectedScreenWakeOutputUID = nil
+            expectedScreenWakeDeadline = nil
+        }
         var observationSucceeded = true
         defer { if observationSucceeded { observationDeadline = nil } }
         do {
@@ -296,8 +349,9 @@ public final class OutputRoutingController {
                     deadline = nil
                     state.phase = .stable
                     state.error = nil
-                    // 销毁会改变 HAL 枚举，必须用清理后的快照刷新界面和待清理列表。
+                    // 销毁会改变 HAL 枚举，必须用清理后的快照刷新界面和待清理列表，并继续执行排队的点击意图。
                     observe(try hardware.snapshot(), at: now)
+                    drainQueue(at: now)
                     return
                 case .departure, .activation: break
                 }
@@ -416,8 +470,14 @@ public final class OutputRoutingController {
                         }
                     }
                     routeHandleSettleDeadline = nil
-                    if confirmedAvailable, !userSelecting,
-                       localPlayback || (!activeIDs.isEmpty && !Set(activeIDs).isDisjoint(with: routeIDs)) {
+                    let returningScreenOutput = expectedScreenWakeOutputUID != nil
+                        && selectedOutput?.uid == expectedScreenWakeOutputUID
+                    if returningScreenOutput {
+                        expectedScreenWakeDeadline = nil
+                        expectedScreenWakeOutputUID = nil
+                        preemption.reset()
+                    } else if confirmedAvailable, !userSelecting,
+                              localPlayback || (!activeIDs.isEmpty && !Set(activeIDs).isDisjoint(with: routeIDs)) {
                         // Apple 耳机接入时可能只改写默认输出；真实进程仍播放原路由时恢复默认，不动会话。
                         switch preemption.decide(stealingUID: selectedOutput?.uid ?? "", at: now) {
                         case .restore:
@@ -456,7 +516,8 @@ public final class OutputRoutingController {
                     }
                     externalAdoptionDeadline = nil
                     // 设置窗口恰好在前台并不能证明用户主动切换；旧设备已离线时仍需保护。
-                    if !userSelecting || !confirmedAvailable,
+                    // 亮屏回归的原显示器输出视为预期恢复，不再触发意外静音。
+                    if !returningScreenOutput, !userSelecting || !confirmedAvailable,
                        try protectUnexpectedOutput(actual, allowedUIDs: state.configured?.memberUIDs
                                                    ?? confirmed.intent.memberUIDs, at: now) {
                         // 静音成功后重新读取同一 HAL 快照，界面不能再展示写入前的未静音状态。
@@ -519,9 +580,9 @@ public final class OutputRoutingController {
             }
             updateCleanup(snapshot)
         } catch {
-            // 仅延迟只读属性中的失效对象；写入失败和切换中的失败不能被掩盖。
+            // 仅延迟只读属性中的失效对象（!obj 与 !dev）；写入失败和切换中的失败不能被掩盖。
             if !state.phase.isBusy, let failure = error as? AudioFailure,
-               failure.status == HAL.badObjectStatus,
+               let status = failure.status, HAL.isMissingObjectStatus(status),
                failure.message.hasPrefix("读取音频") || failure.message.hasPrefix("查询音频") {
                 observationSucceeded = false
                 if observationDeadline == nil { observationDeadline = now.addingTimeInterval(confirmationTimeout) }
@@ -558,7 +619,10 @@ public final class OutputRoutingController {
         let snapshot = try hardware.snapshot()
         resources.recordUnmanagedOutputs(in: snapshot)
         guard try resources.cleanupUnmanagedOutputs() else {
-            step = .cleanup(try member(intent.memberUIDs[0], in: snapshot))
+            let cleanupTarget = intent.isSimultaneous
+                ? try member(intent.memberUIDs[0], in: snapshot)
+                : try singleOutput(intent.memberUIDs[0], in: snapshot)
+            step = .cleanup(cleanupTarget)
             deadline = now.addingTimeInterval(confirmationTimeout)
             state.phase = .awaitingHAL
             return
@@ -570,7 +634,9 @@ public final class OutputRoutingController {
             state.completedSteps.append("已创建并校验新组合")
             target = AudioOutput(id: route.deviceID, uid: route.uid, name: "Auxmo 多设备输出", transport: kAudioDeviceTransportTypeAggregate)
         } else {
-            target = try member(intent.memberUIDs[0], in: snapshot)
+            target = intent.isSimultaneous
+                ? try member(intent.memberUIDs[0], in: snapshot)
+                : try singleOutput(intent.memberUIDs[0], in: snapshot)
         }
         step = .activation(target)
         deadline = now.addingTimeInterval(confirmationTimeout)
@@ -606,10 +672,19 @@ public final class OutputRoutingController {
     /// 不重发 mute、不 sleep、不选择其他设备；过渡期间保持应用重放暂停，直到准确目标确认。
     private func observeOutputProtection(in snapshot: SystemAudioSnapshot, at now: Date) throws -> Bool {
         guard let pending = pendingOutputProtection else { return false }
-        guard let actual = state.actualOutput,
-              actual.id == pending.output.id, actual.uid == pending.output.uid,
-              try hardware.isAlive(actual.id) else {
-            // 旧目标已不再承载媒体输出（或换了句柄），旧请求不能把当前输出永久锁在失败状态。
+        let isStillAlive: Bool
+        if let actual = state.actualOutput,
+           actual.id == pending.output.id, actual.uid == pending.output.uid {
+            do {
+                isStillAlive = try hardware.isAlive(actual.id)
+            } catch let failure as AudioFailure where failure.status.map(HAL.isMissingObjectStatus) == true {
+                isStillAlive = false
+            }
+        } else {
+            isStillAlive = false
+        }
+        guard let actual = state.actualOutput, isStillAlive else {
+            // 旧目标已不再承载媒体输出（或断开/换句柄），旧请求不能把当前输出永久锁在失败状态。
             pendingOutputProtection = nil
             deadline = nil
             state.phase = pending.resumePhase
@@ -630,6 +705,16 @@ public final class OutputRoutingController {
         return true
     }
 
+    private func singleOutput(_ uid: String, in snapshot: SystemAudioSnapshot) throws -> AudioOutput {
+        guard !uid.isEmpty,
+              let output = snapshot.outputs.first(where: { $0.uid == uid }),
+              !output.isAggregate,
+              try hardware.isAlive(output.id) else {
+            throw AudioFailure("所选真实输出已断开或不可用")
+        }
+        return output
+    }
+
     private func member(_ uid: String, in snapshot: SystemAudioSnapshot) throws -> AudioOutput {
         guard let output = snapshot.outputs.first(where: { $0.uid == uid }), output.supportsSimultaneousOutput,
               try hardware.isAlive(output.id) else { throw AudioFailure("所选真实输出已断开或不可用") }
@@ -639,7 +724,11 @@ public final class OutputRoutingController {
     private func validateIntent(_ intent: OutputRoutingIntent, snapshot: SystemAudioSnapshot) throws {
         let uids = intent.memberUIDs
         guard !uids.isEmpty, Set(uids).count == uids.count else { throw AudioFailure("请至少保留一台不重复的输出设备") }
-        for uid in uids { _ = try member(uid, in: snapshot) }
+        if intent.isSimultaneous {
+            for uid in uids { _ = try member(uid, in: snapshot) }
+        } else {
+            _ = try singleOutput(uids[0], in: snapshot)
+        }
     }
 
     public func observationFailed(_ error: Error) {
@@ -669,6 +758,7 @@ public final class OutputRoutingController {
 
     private func fail(_ error: Error, snapshot: SystemAudioSnapshot?, systemOutputID: AudioDeviceID? = nil, at now: Date) {
         pendingOutputProtection = nil
+        externalAdoptionDeadline = nil
         latestSnapshot = snapshot
         state.actualSystemOutputID = systemOutputID
         state.phase = .failed

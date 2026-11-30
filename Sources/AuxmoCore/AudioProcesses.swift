@@ -76,7 +76,8 @@ public enum AudioProcesses {
                         continue
                     }
                     if attempt == 1 { throw error }
-                    if let failure = error as? AudioFailure, failure.status == HAL.badObjectStatus {
+                    if let failure = error as? AudioFailure,
+                       let status = failure.status, HAL.isMissingObjectStatus(status) {
                         Thread.sleep(forTimeInterval: 0.03)
                     }
                 }
@@ -119,7 +120,8 @@ public enum AudioProcesses {
                         continue
                     }
                     if attempt == 1 { throw error }
-                    if let failure = error as? AudioFailure, failure.status == HAL.badObjectStatus {
+                    if let failure = error as? AudioFailure,
+                       let status = failure.status, HAL.isMissingObjectStatus(status) {
                         Thread.sleep(forTimeInterval: 0.03)
                     }
                 }

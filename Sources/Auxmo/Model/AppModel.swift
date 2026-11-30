@@ -30,6 +30,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var playingApplications: [ApplicationAudioRow] = []
     /// 全局安全静音只在本次运行内有效；它叠加在每个 App 自己的静音意图之上。
     @Published private(set) var globalSafetyMuteEnabled = false
+    /// 全局安全静音开启但因既有故障（无活跃静音 Tap）而尚未被静音覆盖的正在发声应用 ID。
+    @Published private(set) var globalSafetyMuteUncoveredApplicationIDs: [String] = []
     @Published private(set) var registeredProcessCount = 0
     @Published private(set) var audioCaptureAccess: SystemAudioCaptureAccess = .notDetermined {
         didSet {
@@ -121,7 +123,11 @@ final class AppModel: ObservableObject {
     }
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+    private var screenSleepObserver: NSObjectProtocol?
+    private var screenWakeObserver: NSObjectProtocol?
     private var activationObserver: NSObjectProtocol?
+    /// 统一的系统睡眠生命周期标志：休眠期间禁止定时器、HAL 监听或刷新提前拉起任何音频会话。
+    private(set) var isSystemSleeping = false
     private var outputRouteListener: AudioObjectPropertyListenerBlock?
     private var processListListener: AudioObjectPropertyListenerBlock?
     private var eventRefreshTask: Task<Void, Never>?
@@ -196,7 +202,19 @@ final class AppModel: ObservableObject {
         routing = OutputRoutingController(hardware: outputHardware)
         routing.localPlaybackOnConfirmedRoute = { [weak self] in
             guard let self, let confirmed = self.outputRouting.confirmed else { return false }
-            return self.sessions.values.contains { $0.output.uid == confirmed.output.uid && $0.isActive }
+            let confirmedPhysicalUIDs: Set<String>
+            if let aggregate = confirmed.aggregate {
+                confirmedPhysicalUIDs = Set(aggregate.outputs.map(\.uid))
+            } else {
+                confirmedPhysicalUIDs = [confirmed.output.uid]
+            }
+            // 只计入真实通过引擎向当前确认路由输出声音的 mixing 会话；
+            // 只读电平计量（.metering）或已独立路由到其他物理设备的会话不阻止系统切换默认输出。
+            return self.sessions.values.contains { session in
+                session.mode == .mixing
+                    && session.isActive
+                    && !Set(session.playbackRoute.playbackDeviceUIDs).isDisjoint(with: confirmedPhysicalUIDs)
+            }
         }
         routing.isUserSelectingOutput = userIsSelectingOutput ?? SystemOutputPicker.isInUse
         routing.beforeChanging = { [weak self] in
@@ -207,6 +225,7 @@ final class AppModel: ObservableObject {
         }
         routing.beforeAdoptingUnexpectedOutput = { [weak self] output in
             guard let self else { return }
+            self.deviceMuteConfirmations.cancel(.init(direction: .output, uid: output.uid))
             // 写入后尚未读回的情况交回路由事务等待，不把它伪装成成功，也不立即锁存永久失败。
             do { try self.outputHardware.setMute(true, output.id) }
             catch let pending as AudioDeviceMutePending {
@@ -263,26 +282,74 @@ final class AppModel: ObservableObject {
         }
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification,
                                                                           object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, !self.isShuttingDown, !self.isShutdown else { return }
-                self.diagnosticEventLog.record(category: "lifecycle", message: "system will sleep")
-                self.listeningStatistics.persist()
-                self.headphones.suspend()
-                self.pauseManagedApplicationsForSleep()
-            }
+            Task { @MainActor in self?.handleSystemWillSleep() }
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
                                                                          object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, !self.isShutdown, !self.isShuttingDown else { return }
-                self.diagnosticEventLog.record(category: "lifecycle", message: "system did wake")
-                self.headphones.resume()
-                // 先读取唤醒后的真实输出，再恢复睡眠暂停的应用，避免把旧设备 UID 重新绑定回来。
-                self.refresh()
-                self.recoverApplicationsPausedForSleep()
-                self.refresh()
-            }
+            Task { @MainActor in self?.handleSystemDidWake() }
         }
+        screenSleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleScreensDidSleep() }
+        }
+        screenWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleScreensDidWake() }
+        }
+    }
+
+    /// 系统即将睡眠：冻结定时器/路由事务期限、闭合统计窗口、暂停全部混音会话并停掉全部物理 Sink IOProc。
+    func handleSystemWillSleep() {
+        guard !isShuttingDown, !isShutdown else { return }
+        isSystemSleeping = true
+        diagnosticEventLog.record(category: "lifecycle", message: "system will sleep")
+        eventRefreshTask?.cancel()
+        eventRefreshTask = nil
+        routeConfirmationTimer?.invalidate()
+        routeConfirmationTimer = nil
+        safetyMute.stopRefresh()
+        deviceMuteConfirmations.cancelAll()
+        // 休眠前先闭合当前统计采样窗口再落盘，防止短休眠（<120s）时长被误计入聆听时长。
+        listeningStatistics.record(at: routingNow, observations: [])
+        listeningStatistics.persist()
+        routing.suspendForSystemSleep()
+        headphones.suspend()
+        pauseManagedApplicationsForSleep()
+        audioEngine.forceStopAllSinksForSleep()
+    }
+
+    /// 系统唤醒：解冻生命周期、为被休眠打断的路由事务重新授予确认期限，并恢复本次休眠暂停的应用。
+    func handleSystemDidWake() {
+        guard !isShutdown, !isShuttingDown else { return }
+        isSystemSleeping = false
+        diagnosticEventLog.record(category: "lifecycle", message: "system did wake")
+        routing.resumeFromSystemSleep(at: routingNow)
+        routing.beginScreenWakeObservation(at: routingNow)
+        headphones.resume()
+        refresh()
+        recoverApplicationsPausedForSleep()
+        updateSafetyMuteRefreshTimer()
+        refresh()
+    }
+
+    /// 熄屏时若当前为 HDMI/DisplayPort 显示器输出，登记亮屏回归豁免，避免亮屏时把显示器误判成抢占或意外静音。
+    func handleScreensDidSleep() {
+        guard !isShutdown, !isShuttingDown, !isSystemSleeping else { return }
+        if let confirmed = outputRouting.confirmed, !confirmed.output.isAggregate,
+           confirmed.output.transport == kAudioDeviceTransportTypeHDMI
+            || confirmed.output.transport == kAudioDeviceTransportTypeDisplayPort {
+            routing.noteExpectedScreenWakeOutput(confirmed.output.uid)
+        }
+    }
+
+    func handleScreensDidWake() {
+        guard !isShutdown, !isShuttingDown, !isSystemSleeping else { return }
+        routing.beginScreenWakeObservation(at: routingNow)
+        refresh()
     }
 
     private func recordDiagnosticChange(_ category: String, old: String?, new: String?) {
@@ -328,7 +395,7 @@ final class AppModel: ObservableObject {
     /// 监听默认输出、物理设备列表与音频进程对象列表变化；通过 120ms 去抖合并突发事件，兼顾低延迟响应与低唤醒功耗。
     private func installOutputRouteListener() {
         let routeListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            Task { @MainActor [weak self] in self?.refreshForPeriodicTimer() }
+            Task { @MainActor [weak self] in self?.refresh() }
         }
         outputRouteListener = routeListener
         _ = AudioObjectAddPropertyListenerBlock(HAL.system, &mediaOutputAddress, DispatchQueue.main, routeListener)
@@ -343,11 +410,11 @@ final class AppModel: ObservableObject {
     }
 
     private func scheduleEventDrivenRefresh() {
-        guard !isShutdown, !isShuttingDown else { return }
+        guard !isShutdown, !isShuttingDown, !isSystemSleeping else { return }
         eventRefreshTask?.cancel()
         eventRefreshTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 120_000_000)
-            guard !Task.isCancelled, let self, !self.isShutdown, !self.isShuttingDown else { return }
+            guard !Task.isCancelled, let self, !self.isShutdown, !self.isShuttingDown, !self.isSystemSleeping else { return }
             self.eventRefreshTask = nil
             self.refresh()
         }
@@ -373,9 +440,10 @@ final class AppModel: ObservableObject {
     }
 
     func refresh() {
-        guard !isShutdown, !isShuttingDown else { return }
+        guard !isShutdown, !isShuttingDown, !isSystemSleeping else { return }
         refreshAudio()
-        guard applicationEnvironment != nil, pendingAudioSnapshotDeadline == nil,
+        let awaitingPendingSnapshot = pendingAudioSnapshotDeadline.map { routingNow < $0 } == true
+        guard applicationEnvironment != nil, !awaitingPendingSnapshot,
               !routing.hasPendingObservation else { return }
         refreshApplicationState()
     }
@@ -383,9 +451,10 @@ final class AppModel: ObservableObject {
     /// 面板隐藏且当前无活跃播放、无受管会话时降低轮询频率（每 6 秒复核一次），
     /// 新发声应用和设备插拔由 HAL 属性监听在 120ms 内即时唤醒。
     private func refreshForPeriodicTimer() {
-        guard !isShutdown, !isShuttingDown else { return }
+        guard !isShutdown, !isShuttingDown, !isSystemSleeping else { return }
         refreshAudio()
-        guard applicationEnvironment != nil, pendingAudioSnapshotDeadline == nil,
+        let awaitingPendingSnapshot = pendingAudioSnapshotDeadline.map { routingNow < $0 } == true
+        guard applicationEnvironment != nil, !awaitingPendingSnapshot,
               !routing.hasPendingObservation else { return }
         if shouldRefreshApplicationStateDuringPolling {
             idlePollTick = 0
@@ -495,6 +564,11 @@ final class AppModel: ObservableObject {
         if !access.allowsApplicationAudio {
             for key in Array(sessions.keys) where cleanupErrors[key] == nil { stop(key) }
             metering.clearAll()
+            if globalSafetyMuteEnabled {
+                globalSafetyMuteEnabled = false
+                globalSafetyMuteUncoveredApplicationIDs = []
+                safetyMute.stopRefresh()
+            }
         }
         return access.allowsApplicationAudio
     }
@@ -512,6 +586,7 @@ final class AppModel: ObservableObject {
 
     /// 界面和 APP 只消费阶段机确认过的事实，刷新本身不抢回任何外部默认输出。
     func refreshAudio() {
+        guard !isShutdown, !isShuttingDown, !isSystemSleeping else { return }
         do {
             let fresh = try outputHardware.snapshot()
             pendingAudioSnapshotDeadline = nil
@@ -531,9 +606,15 @@ final class AppModel: ObservableObject {
                     && ((try? outputHardware.isAlive(output.id)) ?? false)
             }
             alivePhysicalOutputs = alivePhysical
-            audioEngine.updatePhysicalOutputs(alivePhysical)
+            // 传给引擎的物理输出表同时包含单输出 AirPlay/虚拟设备（若其 alive），与单设备路由保持一致。
+            let aliveNonAggregate = observed.outputs.filter { output in
+                !output.isAggregate && ((try? outputHardware.isAlive(output.id)) ?? false)
+            }
+            audioEngine.updatePhysicalOutputs(aliveNonAggregate)
             if audioError != nil { audioError = nil }
             if let confirmed = outputRouting.confirmed, !outputRouting.phase.isBusy {
+                // 唤醒瞬间若输出尚未收敛，等 confirmed 首次稳定后再自动恢复本次睡眠暂停的应用，避免永久卡死静音。
+                recoverApplicationsPausedForSleep()
                 // 路由请求可能在一次硬件读回内直接确认，不能让 APP 仍绑定旧输出后误判为外部变化。
                 // rebind 本身只修改发生变化的托管行，不会在每轮轮询里重复发布状态。
                 rebindManagedApplications(to: confirmed.output.uid)
@@ -650,10 +731,16 @@ final class AppModel: ObservableObject {
         routeConfirmationTimer = timer
     }
 
-    /// 耳机页与驱动共用全部可控物理设备；播放路由切换不撤销仍在线耳机的控制资格。
+    /// 耳机页与驱动共用全部存活可控物理设备；过滤 `isAlive == false` 避免唤醒初期把尚未就绪的蓝牙耳机锁成永久失败。
     private func updateHeadphoneControl(from snapshot: SystemAudioSnapshot) {
+        let aliveOutputs = snapshot.outputs.filter { output in
+            !output.isAggregate && ((try? outputHardware.isAlive(output.id)) ?? true)
+        }
+        let aliveSnapshot = SystemAudioSnapshot(outputs: aliveOutputs,
+                                                selectedID: snapshot.selectedID,
+                                                controls: snapshot.controls)
         var next = headphoneControl
-        next.update(snapshot: snapshot, supports: { headphones.supports($0) })
+        next.update(snapshot: aliveSnapshot, supports: { headphones.supports($0) })
         if next != headphoneControl { headphoneControl = next }
         headphones.updateOutputs(next.candidates)
     }
@@ -787,6 +874,8 @@ final class AppModel: ObservableObject {
         // 进程读取失败撤销旧的重试授权，不能在确认后把后来发生的真实错误清掉。
         pendingApplicationReapplies.removeAll()
         for key in Array(mixStates.keys) where mixStates[key]?.managed == true {
+            // 休眠标记保留可恢复语义，不能被休眠/唤醒瞬态快照故障覆盖为永久失败。
+            if mixStates[key]?.failureReason == .systemSleep { continue }
             latchApplicationFailure(reason, for: key)
         }
         // 暂停不等于释放：mixing tap 必须保留，等待明确的错误恢复路径处理。
@@ -808,8 +897,11 @@ final class AppModel: ObservableObject {
     }
 
     /// 唤醒后只恢复由本次睡眠标记的应用，不清除权限、路由或会话健康检查产生的真实错误。
+    /// 仅在快照可信且已确认输出稳定时恢复，避免唤醒初期 `AudioSnapshotPending` 期间把应用过早放回不确定输出。
     private func recoverApplicationsPausedForSleep() {
-        guard let outputUID = outputRouting.confirmed?.output.uid else { return }
+        guard !isSystemSleeping, audio != nil,
+              !outputRouting.phase.isBusy, outputRouting.phase != .failed,
+              let outputUID = outputRouting.confirmed?.output.uid else { return }
         for key in Array(mixStates.keys) {
             guard mixStates[key]?.failureReason == .systemSleep else { continue }
             mixStates[key]?.recoverSystemSleep(outputUID: outputUID)
@@ -855,10 +947,12 @@ final class AppModel: ObservableObject {
     }
 
     private func reconcileSessions() {
+        guard !isSystemSleeping else { return }
         isReconcilingBatch = true
         defer {
             isReconcilingBatch = false
             _ = try? audioEngine.releaseIdleSinks()
+            refreshGlobalSafetyMuteCoverage()
             refreshAudioGraphPlan()
         }
         let visible = Set(applications.map(\.id))
@@ -867,6 +961,35 @@ final class AppModel: ObservableObject {
             latchApplicationFailure("匿名音频进程已退出，请确认来源后重新应用。", for: key)
         }
         for app in applications { reconcile(app) }
+    }
+
+    /// 区分“用户要求全局静音”与“全部正在播放的应用已建立静音链路”；若有应用因既有故障无静音 Tap，明确暴露未覆盖名单。
+    private func refreshGlobalSafetyMuteCoverage() {
+        guard globalSafetyMuteEnabled else {
+            if !globalSafetyMuteUncoveredApplicationIDs.isEmpty {
+                globalSafetyMuteUncoveredApplicationIDs = []
+            }
+            return
+        }
+        let uncoveredRows = applications.filter { app in
+            guard app.isRunningOutput else { return false }
+            guard let session = sessions[app.id] else { return true }
+            if session.mode == .mixing {
+                return !(session.isActive || session.isSuspendedForOutputChange)
+            }
+            return true
+        }
+        let uncoveredIDs = uncoveredRows.map(\.id).sorted()
+        if globalSafetyMuteUncoveredApplicationIDs != uncoveredIDs {
+            globalSafetyMuteUncoveredApplicationIDs = uncoveredIDs
+            if !uncoveredRows.isEmpty {
+                let labels = uncoveredRows.map(\.label).joined(separator: "、")
+                let message = "全局安全静音未覆盖因故障未接管的应用：\(labels)"
+                operationError = message
+                diagnosticEventLog.record(category: "applicationSafetyMute",
+                                          message: "uncovered: \(uncoveredIDs.joined(separator: ", "))")
+            }
+        }
     }
 
     func refreshAudioGraphPlan() {
@@ -920,10 +1043,11 @@ final class AppModel: ObservableObject {
     }
 
     func reconcile(_ app: ApplicationAudioRow) {
-        guard !isShutdown, !isShuttingDown else { return }
+        guard !isShutdown, !isShuttingDown, !isSystemSleeping else { return }
         defer {
             if !isReconcilingBatch {
                 _ = try? audioEngine.releaseIdleSinks()
+                refreshGlobalSafetyMuteCoverage()
                 refreshAudioGraphPlan()
             }
         }
@@ -1039,11 +1163,18 @@ final class AppModel: ObservableObject {
                 } else {
                     session.setEffect(nil)
                 }
+                let sinkHandleChanged = expectedPlaybackRoute.playbackDeviceUIDs.contains { uid in
+                    guard let sink = audioEngine.sink(for: uid),
+                          let latest = alivePhysicalOutputs.first(where: { $0.uid == uid }) else { return false }
+                    return sink.output.id != latest.id
+                }
                 if session.output.uid != output.uid
+                    || session.output.id != output.id
                     || session.playbackRoute != expectedPlaybackRoute
-                    || session.isSuspendedForOutputChange {
+                    || session.isSuspendedForOutputChange
+                    || sinkHandleChanged {
                     // 复用同一个 process tap，避免静音来源在旧 tap 销毁与新 tap 建立之间短暂漏声。
-                    // 输出 UID 未变时也可能经历过暂停（例如媒体与提示音默认值重新对齐），仍要恢复重放。
+                    // 同 UID 换 HAL 句柄或输出恢复时同步重绑物理 Sink，不让活跃会话继续绑定旧 ID。
                     try session.switchOutput(to: output, playbackRoute: expectedPlaybackRoute)
                 }
                 try session.checkHealth(expectingAudio: app.isRunningOutput)
@@ -1140,12 +1271,14 @@ final class AppModel: ObservableObject {
     }
 
     private func updateMeteringActivity() {
-        guard !isShutdown else { return }
+        guard !isShutdown, !isShuttingDown, !isSystemSleeping else { return }
         refreshAudioCaptureAccess()
         metering.updateActivity(sessions: sessions) { [weak self] in
-            guard let self, !self.isShutdown, !self.isShuttingDown else { return }
+            guard let self, !self.isShutdown, !self.isShuttingDown, !self.isSystemSleeping else { return }
             self.metering.refresh(rows: self.playingApplications, sessions: self.sessions)
         }
+        let awaitingPendingSnapshot = pendingAudioSnapshotDeadline.map { routingNow < $0 } == true
+        guard !awaitingPendingSnapshot, !routing.hasPendingObservation else { return }
         reconcileSessions()
     }
 
@@ -1211,7 +1344,7 @@ final class AppModel: ObservableObject {
         guard inputAudio?.inputs.contains(where: { $0.id == id && $0.uid == input.uid }) == true else {
             inputOperationError = "所选麦克风已断开，请刷新。"; return
         }
-        let key = DeviceMuteConfirmationController.Key(direction: .input, id: id)
+        let key = DeviceMuteConfirmationController.Key(direction: .input, uid: input.uid)
         deviceMuteConfirmations.cancel(key)
         do {
             try validateInputControlIdentity(input)
@@ -1270,6 +1403,20 @@ final class AppModel: ObservableObject {
         globalSafetyMuteEnabled = enabled
         diagnosticEventLog.record(category: "applicationSafetyMute",
                                   message: enabled ? "enabled" : "disabled")
+        if !enabled {
+            globalSafetyMuteUncoveredApplicationIDs = []
+            // 关闭全局静音时，若未受用户管理的临时静音会话曾在全局静音期间锁存瞬态失败，先清除并释放，避免解除静音后永久无声。
+            for (key, session) in Array(sessions) where session.mode == .mixing && cleanupErrors[key] == nil {
+                guard let state = mixStates[key],
+                      !state.managed,
+                      effectiveApplicationAudioEffect(for: key) == nil,
+                      !effectiveApplicationAudioRoute(for: key).isCustom else { continue }
+                if state.failure != nil {
+                    mixStates[key]?.disable()
+                    _ = stop(key)
+                }
+            }
+        }
         applyGlobalSafetyMuteToSessions()
         // 开启时让所有当前播放项进入 mixing；关闭时回到各自原有的管理或只读计量状态。
         reconcileSessions()
@@ -1296,9 +1443,11 @@ final class AppModel: ObservableObject {
 
     /// 系统没有同步的新播放通知；短周期只读观察仍受模型生命周期与开关约束。
     private func updateSafetyMuteRefreshTimer() {
-        safetyMute.setRefreshActive(monitorsSystem && globalSafetyMuteEnabled && !isShuttingDown && !isShutdown) { [weak self] in
-            guard let self, !self.isShutdown, !self.isShuttingDown,
+        safetyMute.setRefreshActive(monitorsSystem && globalSafetyMuteEnabled && !isShuttingDown && !isShutdown && !isSystemSleeping) { [weak self] in
+            guard let self, !self.isShutdown, !self.isShuttingDown, !self.isSystemSleeping,
                   self.globalSafetyMuteEnabled else { return }
+            let awaitingPendingSnapshot = self.pendingAudioSnapshotDeadline.map { self.routingNow < $0 } == true
+            guard !awaitingPendingSnapshot, !self.routing.hasPendingObservation else { return }
             self.refreshApplicationState()
         }
     }
@@ -1555,29 +1704,38 @@ final class AppModel: ObservableObject {
         routing.discardQueuedRequestForShutdown()
         pendingApplicationReapplies.removeAll()
         processReadRecoveries.removeAll()
-        guard stopAll() else {
-            return .failed(cleanupErrors.keys.sorted().compactMap { cleanupErrors[$0] }.joined(separator: "；"))
-        }
+        listeningStatistics.persist()
+        let sessionsStopped = stopAll()
+        var engineFailure: String?
         do {
             try audioEngine.shutdown()
         } catch {
-            return .failed(error.localizedDescription)
+            engineFailure = error.localizedDescription
+        }
+        guard sessionsStopped else {
+            return .failed(cleanupErrors.keys.sorted().compactMap { cleanupErrors[$0] }.joined(separator: "；"))
+        }
+        if let engineFailure {
+            return .failed(engineFailure)
         }
         if !shutdownSweepCompleted {
-            shutdownSweepCompleted = true
             do {
-                // 退出前重新枚举一次，清理尚未进入 pendingCleanup 的孤儿聚合。
+                // 退出前重新枚举一次，清理尚未进入 pendingCleanup 的孤儿聚合；瞬态未收敛保持等待而非立即失败。
                 routing.observe(try outputHardware.snapshot(), at: routingNow)
+                shutdownSweepCompleted = true
+            } catch is AudioSnapshotPending {
+                return .waiting
             } catch {
                 return .failed(error.localizedDescription)
             }
         }
         if routing.retainedRoute != nil || !outputRouting.pendingCleanup.isEmpty || outputRouting.phase.isBusy {
-            if !shutdownRouteRequested, !outputRouting.phase.isBusy {
+            if !outputRouting.phase.isBusy && (!shutdownRouteRequested || !outputRouting.pendingCleanup.isEmpty) {
                 shutdownRouteRequested = true
                 routing.stop(at: routingNow)
             }
             do { routing.observe(try outputHardware.snapshot(), at: routingNow) }
+            catch is AudioSnapshotPending { return .waiting }
             catch { return .failed(error.localizedDescription) }
             if outputRouting.phase == .failed {
                 return .failed(outputRouting.error ?? "音频组合未能释放。")
@@ -1596,6 +1754,8 @@ final class AppModel: ObservableObject {
         removeOutputRouteListener()
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        if let screenSleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(screenSleepObserver) }
+        if let screenWakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(screenWakeObserver) }
         if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
         diagnosticEventLog.record(category: "lifecycle", message: "shutdown completed")
         return .complete

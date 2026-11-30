@@ -25,7 +25,20 @@ public final class HeadphoneControllerGroup: ObservableObject {
 
     public func supports(_ output: AudioOutput) -> Bool {
         guard !shuttingDown, output.isBluetooth else { return false }
-        return controller(for: output.uid).supports(output)
+        if let existing = controllers[output.uid] {
+            return existing.supports(output)
+        }
+        // 未支持设备不缓存控制器与 Combine 订阅，避免蓝牙音箱/未知外设长期占用内存与广播开销。
+        let probe = makeController()
+        let supported = probe.supports(output)
+        if supported {
+            if suspended { probe.suspend() }
+            controllers[output.uid] = probe
+            subscriptions[output.uid] = probe.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+        }
+        return supported
     }
 
     private func controller(for uid: String) -> HeadphoneController {
