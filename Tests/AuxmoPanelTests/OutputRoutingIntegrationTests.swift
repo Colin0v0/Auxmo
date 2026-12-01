@@ -1599,6 +1599,7 @@ final class MemoryAudioSession: ApplicationAudioSession {
         if failStop { throw AudioFailure("注入：旧会话释放失败") }
         isActive = false; isSuspendedForOutputChange = false; isReleased = true
     }
-    // 模拟会话不生成虚构电平，验收只检查目标和生命周期，不将它当真实发声证据。
-    func consumePeak() -> Float? { nil }
+    /// 仅由电平生命周期测试显式注入合成峰值，普通会话保持未读取状态。
+    var peak: Float?
+    func consumePeak() -> Float? { peak }
 }

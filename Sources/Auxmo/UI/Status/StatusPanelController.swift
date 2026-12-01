@@ -232,6 +232,12 @@ final class StatusPanelController: NSObject {
         mainWindow?.contentMinSize = AuxmoDashboardWindow.minimumContentSize
         mainWindow?.minSize = mainWindow?.frameRect(forContentRect: NSRect(origin: .zero, size: AuxmoDashboardWindow.minimumContentSize)).size ?? .zero
         mainWindow?.makeKeyAndOrderFront(nil)
+        // 窗口关闭后保留宿主，重新显示不会再次触发 SwiftUI onAppear。
+        // 每次打开都恢复原生窗口的可见状态，让电平与麦克风读取独立于菜单栏浮层。
+        model.setMeteringVisible(true, for: .controlWindow)
+        model.setApplicationMetersSelected(dashboardSelection.page.displaysApplications, for: .controlWindow)
+        model.setInputControlsVisible(dashboardSelection.page == .microphone, for: .controlWindow)
+        model.refresh()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -437,6 +443,7 @@ extension StatusPanelController: NSWindowDelegate {
     func windowDidDeminiaturize(_ notification: Notification) {
         if notification.object as? NSWindow === mainWindow {
             model.setMeteringVisible(true, for: .controlWindow)
+            model.setInputControlsVisible(dashboardSelection.page == .microphone, for: .controlWindow)
         }
     }
 
