@@ -351,9 +351,71 @@ struct OutputProtectionRecoveryTests {
         #expect(f.model.outputRouting.error?.contains("期限") == true)
         #expect(session.isSuspendedForOutputChange && session.stopCount == 0)
         #expect(f.hardware.muteWrites.count == 1)
+        f.audio.now = f.audio.now.addingTimeInterval(120)
+        f.model.refresh()
+        #expect(f.model.outputRouting.phase == .failed && !session.isActive)
+        #expect(f.hardware.muteWrites.count == 1)
+        #expect(f.model.mixStates[f.id]?.failure == nil)
+        #expect(!f.model.outputRouting.completedSteps.contains("已请求意外输出静音，等待设备确认"))
+        // 迟到的真实确认仍可恢复同一会话，避免一次蓝牙延迟锁死整个路由。
         f.hardware.commitMute(on: 1)
         f.model.refresh()
+        #expect(f.model.outputRouting.phase == .stable)
+        #expect(f.model.outputRouting.error == nil)
+        #expect(f.model.outputRouting.confirmed?.output.uid == "speaker")
+        #expect(session.isActive && session.gain == 0.4 && session.stopCount == 0)
+        #expect(f.hardware.muteWrites.count == 1)
+    }
+
+    @Test func dismissingProtectionTimeoutKeepsPlaybackPausedUntilConfirmation() throws {
+        let f = try Fixture(headphoneSelected: true)
+        defer { f.close() }
+        f.model.setApplicationGain(0.4, for: f.id)
+        let session = try #require(f.model.sessions[f.id] as? MemoryAudioSession)
+        f.hardware.deferMute = true
+        f.hardware.outputs.removeAll { $0.id == 2 }
+        f.hardware.selected = 1; f.hardware.systemSelected = 1
+        f.model.refresh()
+        f.audio.now = f.audio.now.addingTimeInterval(4)
+        f.model.refresh()
+        f.model.dismissSimultaneousOutputError()
+        #expect(f.model.outputRouting.error == nil && f.model.outputRouting.phase == .failed)
+        #expect(!session.isActive && session.isSuspendedForOutputChange)
+        f.hardware.commitMute(on: 1)
+        f.model.refresh()
+        #expect(f.model.outputRouting.phase == .stable && session.isActive)
+        #expect(f.hardware.muteWrites.count == 1)
+    }
+
+    @Test func timedOutProtectionDoesNotBlockReturnToTheOriginalDevice() throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.hardware.deferMute = true
+        f.hardware.selected = 2; f.hardware.systemSelected = 2
+        f.model.refresh()
+        f.audio.now = f.audio.now.addingTimeInterval(4)
+        f.model.refresh()
         #expect(f.model.outputRouting.phase == .failed)
+        // 超时以后回到原设备，旧耳机请求不得继续阻止扬声器的电平与处理。
+        f.hardware.selected = 1; f.hardware.systemSelected = 1
+        f.model.refresh()
+        #expect(f.model.outputRouting.phase == .stable && f.model.outputRouting.error == nil)
+        #expect(f.model.outputRouting.confirmed?.output.uid == "speaker")
+        #expect(f.hardware.muteWrites.map { $0.1 } == [2])
+    }
+
+    @Test func explicitCurrentOutputSelectionSupersedesExpiredProtection() throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.hardware.deferMute = true
+        f.hardware.selected = 2; f.hardware.systemSelected = 2
+        f.model.refresh()
+        f.audio.now = f.audio.now.addingTimeInterval(4)
+        f.model.refresh()
+        f.model.selectOutput(2)
+        #expect(f.model.outputRouting.confirmed?.output.uid == "headphone")
+        #expect(f.model.outputRouting.error == nil)
+        #expect(f.hardware.muteWrites.map { $0.1 } == [2])
     }
 
     @Test func anotherDevicesMuteCannotConfirmThePendingTarget() throws {
@@ -404,7 +466,8 @@ struct OutputProtectionRecoveryTests {
         #expect(f.model.outputRouting.confirmed?.output.id == 4 && f.model.outputRouting.error == nil)
     }
 
-    @Test func delayedProtectionOfAnOutsiderPreservesTheUnavailableGroupSelection() throws {
+    @Test(arguments: [false, true])
+    func delayedProtectionOfAnOutsiderPreservesTheUnavailableGroupSelection(afterTimeout: Bool) throws {
         let f = try Fixture()
         defer { f.close() }
         #expect(f.model.startSimultaneousOutput(["headphone", "usb"]))
@@ -413,6 +476,11 @@ struct OutputProtectionRecoveryTests {
         f.hardware.selected = 1; f.hardware.systemSelected = 1
         f.model.refresh()
         #expect(f.model.outputRouting.phase == .awaitingHAL)
+        if afterTimeout {
+            f.audio.now = f.audio.now.addingTimeInterval(4)
+            f.model.refresh()
+            #expect(f.model.outputRouting.phase == .failed)
+        }
         f.hardware.commitMute(on: 1)
         f.model.refresh()
         #expect(f.model.outputRouting.phase == .awaitingMembers && f.model.outputRouting.error == nil)

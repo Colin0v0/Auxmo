@@ -104,8 +104,12 @@ public final class OutputRoutingController {
         let output: AudioOutput
         let resumePhase: OutputRoutingPhase
         let deadline: Date
+        let confirmed: ConfirmedOutputRoute?
+        var timedOut = false
     }
     private var pendingOutputProtection: PendingOutputProtection?
+    /// 自动静音的迟到读回仍可确认；应用保持暂停，常规轮询继续观察同一请求。
+    public var isAwaitingOutputProtection: Bool { pendingOutputProtection != nil }
     /// APP 接管后声音由本进程重放；只要仍有活动会话在已确认路由，就属于真实播放事实。
     public var localPlaybackOnConfirmedRoute: (() -> Bool)?
     /// 用户正在控制中心或声音设置里明确选择输出时，外部变化属于用户意图，不能抢回。
@@ -269,11 +273,11 @@ public final class OutputRoutingController {
         if state.phase.isBusy, step != nil {
             deadline = now.addingTimeInterval(confirmationTimeout)
         }
-        if let pending = pendingOutputProtection {
+        if let pending = pendingOutputProtection, !pending.timedOut {
             let until = now.addingTimeInterval(confirmationTimeout)
             pendingOutputProtection = PendingOutputProtection(output: pending.output,
                                                               resumePhase: pending.resumePhase,
-                                                              deadline: until)
+                                                              deadline: until, confirmed: pending.confirmed)
             deadline = until
         }
     }
@@ -611,8 +615,8 @@ public final class OutputRoutingController {
         state.error = nil
         state.warning = nil
         warningDeviceUID = nil
-        // 清除提示不是重新接管；从真实默认输出重新观察，APP 仍需明确重新应用。
-        state.phase = .stable
+        // 自动静音尚未确认时，关闭提示只隐藏文案，路由继续暂停等待真实确认。
+        if pendingOutputProtection == nil { state.phase = .stable }
     }
 
     private func activate(_ intent: OutputRoutingIntent, at now: Date) throws {
@@ -658,7 +662,8 @@ public final class OutputRoutingController {
             try beforeAdoptingUnexpectedOutput(output)
         } catch let pending as AudioDeviceMutePending where pending.deviceID == output.id && pending.muted {
             let until = now.addingTimeInterval(confirmationTimeout)
-            pendingOutputProtection = PendingOutputProtection(output: output, resumePhase: state.phase, deadline: until)
+            pendingOutputProtection = PendingOutputProtection(output: output, resumePhase: state.phase,
+                                                              deadline: until, confirmed: state.confirmed)
             deadline = until
             state.phase = .awaitingHAL
             state.completedSteps.append("已请求意外输出静音，等待设备确认")
@@ -687,22 +692,42 @@ public final class OutputRoutingController {
             // 旧目标已不再承载媒体输出（或断开/换句柄），旧请求不能把当前输出永久锁在失败状态。
             pendingOutputProtection = nil
             deadline = nil
-            state.phase = pending.resumePhase
+            restoreOutputProtectionContext(pending, in: snapshot)
             return false
         }
         if case .available(_, let mute)? = snapshot.controls[actual.id], mute.muted == true {
             protectedUnexpectedOutputUID = actual.uid
             pendingOutputProtection = nil
             deadline = nil
-            state.phase = pending.resumePhase
+            restoreOutputProtectionContext(pending, in: snapshot)
             state.completedSteps.append("已确认意外输出静音")
             return false
         }
-        guard now < pending.deadline else {
-            throw AudioFailure("设备未在期限内确认静音变更，请重新选择输出")
+        if now >= pending.deadline, !pending.timedOut {
+            // 期限只结束快速等待。保留准确设备与原路由上下文，允许迟到的真实读回完成本次请求。
+            // 未确认时继续暂停应用，既不重发静音，也不把设备未静音伪装成成功。
+            var expired = pending
+            expired.timedOut = true
+            pendingOutputProtection = expired
+            deadline = nil
+            state.phase = .failed
+            state.confirmed = nil
+            state.error = "设备未在期限内确认静音变更，请重新选择输出"
+            state.completedSteps.removeAll { $0 == "已请求意外输出静音，等待设备确认" }
         }
         updateCleanup(snapshot)
         return true
+    }
+
+    /// 只恢复本次自动保护造成的暂停；其他硬件错误仍走 fail 并清除这份恢复资格。
+    private func restoreOutputProtectionContext(_ pending: PendingOutputProtection,
+                                                in snapshot: SystemAudioSnapshot) {
+        state.phase = pending.resumePhase
+        if pending.timedOut {
+            state.confirmed = pending.confirmed
+            state.error = nil
+            refreshConfirmedHandles(in: snapshot)
+        }
     }
 
     private func singleOutput(_ uid: String, in snapshot: SystemAudioSnapshot) throws -> AudioOutput {

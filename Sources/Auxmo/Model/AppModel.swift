@@ -106,6 +106,7 @@ final class AppModel: ObservableObject {
     private var processReadRecoveries: [String: ProcessReadRecovery] = [:]
     let outputHardware: MultiOutputHardware
     private let monitorsSystem: Bool
+    private let readInputSnapshot: () throws -> SystemInputSnapshot
     private var timer: Timer?
     /// 静音下发与短周期发现的所有权独立于音频路由协调。
     private let safetyMute = GlobalSafetyMuteController()
@@ -183,7 +184,8 @@ final class AppModel: ObservableObject {
          userIsSelectingOutput: (() -> Bool)? = nil,
          appAudioRouteStore: AppAudioRouteStore? = nil,
          appAudioEffectStore: AppAudioEffectStore? = nil,
-         appAudioEffectsEnabled: Bool = false) {
+         appAudioEffectsEnabled: Bool = false,
+         readInputSnapshot: @escaping () throws -> SystemInputSnapshot = SystemInput.snapshot) {
         let engine = audioEngine ?? AuxmoAudioEngine()
         self.audioEngine = engine
         if let headphoneControllerFactory {
@@ -192,6 +194,7 @@ final class AppModel: ObservableObject {
         self.observesHeadphones = startsMonitoring || headphoneControllerFactory != nil
         self.outputHardware = outputHardware
         self.monitorsSystem = startsMonitoring
+        self.readInputSnapshot = readInputSnapshot
         let routeStore = appAudioRouteStore ?? AppAudioRouteStore()
         self.routes = StoredConfiguration(read: routeStore.load, write: routeStore.save)
         let effectStore = appAudioEffectStore ?? AppAudioEffectStore()
@@ -635,7 +638,7 @@ final class AppModel: ObservableObject {
                     }
                     _ = preserveMixingSession(key)
                 }
-                if outputRouting.phase == .failed {
+                if outputRouting.phase == .failed, !routing.isAwaitingOutputProtection {
                     pendingApplicationReapplies.removeAll()
                     for key in Array(mixStates.keys) where mixStates[key]?.managed == true && mixStates[key]?.failure == nil {
                         markApplicationOutputChanged(for: key)
@@ -747,7 +750,7 @@ final class AppModel: ObservableObject {
 
     private func refreshInputs() {
         do {
-            let nextInput = try SystemInput.snapshot()
+            let nextInput = try readInputSnapshot()
             if inputAudio != nextInput { inputAudio = nextInput }
             if inputError != nil { inputError = nil }
         } catch {
@@ -1248,7 +1251,9 @@ final class AppModel: ObservableObject {
     }
 
     func setMeteringVisible(_ visible: Bool, for surface: MeterSurface) {
+        let inputsWereNeeded = shouldRefreshInputs
         metering.setVisible(visible, surface: surface)
+        if shouldRefreshInputs, !inputsWereNeeded { refreshInputs() }
         updateMeteringActivity()
     }
 
