@@ -98,6 +98,11 @@ public struct AudioSinkHardware {
     }
 }
 
+/// 同代候选边共享提交门。每个槽在控制面持有引用，实时回调只借用裸指针。
+final class SinkSwitchAuthorization {
+    let committed = Atomic<Bool>(false)
+}
+
 /// 单个输入边槽位：由单个原子状态字通过 CAS 严格划分主线程写入/重连期、音频线程执行/退役期与回收期，彻底消除淡出退役竞态。
 final class SinkEdgeSlot {
     enum State: UInt8 {
@@ -105,10 +110,17 @@ final class SinkEdgeSlot {
         case active = 1
         case disconnecting = 2
         case retired = 3
+        case prepared = 4
+        case cut = 5
     }
 
     let state = Atomic<UInt8>(State.empty.rawValue)
     var rawRing: UnsafeMutableRawPointer?
+    var rawAuthorization: UnsafeMutableRawPointer?
+    var preparationEpoch: UInt64 = 0
+    var preparationFloor: UInt64 = 0
+    var requiresSourceFrames = false
+    let preparationReady = Atomic<Bool>(false)
     var reader: AudioSinkEdgeReader
 
     init(sampleRate: Double) {
@@ -123,8 +135,10 @@ final class SinkRenderState {
 
     let sampleRate: Double
     let outputEnabled = Atomic<Bool>(true)
+    let safetyMuted = Atomic<Bool>(false)
     let fault = Atomic<Bool>(false)
     let callbacks = Atomic<UInt64>(0)
+    let safetyRevision = Atomic<UInt64>(0)
     let underrunCount = Atomic<UInt64>(0)
     let overrunCount = Atomic<UInt64>(0)
     let driftPPM = Atomic<Int32>(0)
@@ -174,12 +188,31 @@ final class SinkRenderState {
 
         for slot in slots {
             let slotState = slot.state.load(ordering: .acquiring)
-            guard slotState == SinkEdgeSlot.State.active.rawValue
-                    || slotState == SinkEdgeSlot.State.disconnecting.rawValue,
-                  let rawRing = slot.rawRing else {
+            if slotState == SinkEdgeSlot.State.cut.rawValue {
+                // 只有读线程确认不再使用该槽之后，控制面才允许归还引用。
+                slot.state.store(SinkEdgeSlot.State.retired.rawValue, ordering: .releasing)
                 continue
             }
+            guard slotState == SinkEdgeSlot.State.active.rawValue
+                    || slotState == SinkEdgeSlot.State.disconnecting.rawValue
+                    || slotState == SinkEdgeSlot.State.prepared.rawValue,
+                  let rawRing = slot.rawRing else { continue }
             let ring = Unmanaged<AudioBroadcastRingBuffer>.fromOpaque(rawRing).takeUnretainedValue()
+            if slotState == SinkEdgeSlot.State.prepared.rawValue {
+                guard let raw = slot.rawAuthorization else { continue }
+                if !Unmanaged<SinkSwitchAuthorization>.fromOpaque(raw).takeUnretainedValue().committed.load(ordering: .acquiring) {
+                    // 不消耗样本、不推进淡入、不碰混音总线，只证明当代数据足够下一块处理。
+                    let rate = ring.sampleRate
+                    let needed = UInt64(ceil(Double(frames) * rate / sampleRate * 1.005)) + 3
+                    let seq = ring.publishedFrames
+                    let enough = !slot.requiresSourceFrames || (needed <= UInt64(ring.capacityFrames / 2)
+                        && seq >= slot.preparationFloor && seq - slot.preparationFloor >= needed)
+                    let ready = ring.active.load(ordering: .acquiring)
+                        && ring.epoch.load(ordering: .acquiring) == slot.preparationEpoch && enough
+                    slot.preparationReady.store(ready, ordering: .releasing)
+                    continue
+                }
+            }
             let disconnecting = slotState == SinkEdgeSlot.State.disconnecting.rawValue
             let finished = slot.reader.mixIntoBus(
                 from: ring,
@@ -233,6 +266,27 @@ final class SinkRenderState {
         }
         return (UnsafePointer(leftScratch), UnsafePointer(rightScratch), chunkPeak)
     }
+
+    /// 全局安全静音期间输出缓冲已全零；无需读取或混合 PCM，但仍须通过 CAS 确认退役槽位以便主线程回收。
+    @inline(__always)
+    func retireSlotsWhileSafetyMuted() {
+        for slot in slots {
+            let slotState = slot.state.load(ordering: .acquiring)
+            if slotState == SinkEdgeSlot.State.cut.rawValue {
+                _ = slot.state.compareExchange(
+                    expected: SinkEdgeSlot.State.cut.rawValue,
+                    desired: SinkEdgeSlot.State.retired.rawValue,
+                    ordering: .acquiringAndReleasing
+                )
+            } else if slotState == SinkEdgeSlot.State.disconnecting.rawValue {
+                _ = slot.state.compareExchange(
+                    expected: SinkEdgeSlot.State.disconnecting.rawValue,
+                    desired: SinkEdgeSlot.State.retired.rawValue,
+                    ordering: .acquiringAndReleasing
+                )
+            }
+        }
+    }
 }
 
 let auxmoSinkAudioCallback: AudioDeviceIOProc = { _, _, _, _, output, _, context in
@@ -243,6 +297,13 @@ let auxmoSinkAudioCallback: AudioDeviceIOProc = { _, _, _, _, output, _, context
     guard let context else { return noErr }
     let state = Unmanaged<SinkRenderState>.fromOpaque(context).takeUnretainedValue()
     guard state.outputEnabled.load(ordering: .acquiring) else { return noErr }
+    if state.safetyMuted.load(ordering: .acquiring) {
+        // 全局安全静音门控：缓冲开头已清零，直接返回确保下一次可控回调零残留输出；同时确认已退出或切断槽位退役。
+        state.retireSlotsWhileSafetyMuted()
+        state.peak.publish(0)
+        state.callbacks.wrappingAdd(1, ordering: .releasing)
+        return noErr
+    }
     guard !outs.isEmpty else {
         state.fault.store(true, ordering: .relaxed)
         return noErr
@@ -279,6 +340,7 @@ let auxmoSinkAudioCallback: AudioDeviceIOProc = { _, _, _, _, output, _, context
     var maxPeak: Float = 0
     while offset < frames {
         let chunk = min(SinkRenderState.scratchChunkFrames, frames - offset)
+        let revision = state.safetyRevision.load(ordering: .acquiring)
         let (leftPtr, rightPtr, chunkPeak) = state.renderChunk(frames: chunk, totalChannels: totalChannels)
         maxPeak = max(maxPeak, chunkPeak)
 
@@ -297,11 +359,21 @@ let auxmoSinkAudioCallback: AudioDeviceIOProc = { _, _, _, _, output, _, context
             }
             channelCursor += channels
         }
+        // 安全撤销撞上正在混音的共享总线时，丢弃这一小块，不能提交已经混入旧边的样本。
+        if !state.outputEnabled.load(ordering: .acquiring)
+            || state.safetyMuted.load(ordering: .acquiring)
+            || revision != state.safetyRevision.load(ordering: .acquiring) {
+            for buffer in outs {
+                guard let data = buffer.mData, buffer.mDataByteSize > 0 else { continue }
+                let frameBytes = Int(buffer.mNumberChannels) * MemoryLayout<Float>.size
+                memset(data.advanced(by: offset * frameBytes), 0, chunk * frameBytes)
+            }
+        }
         offset += chunk
     }
 
     state.peak.publish(maxPeak)
-    state.callbacks.wrappingAdd(1, ordering: .relaxed)
+    state.callbacks.wrappingAdd(1, ordering: .releasing)
     return noErr
 }
 
@@ -338,6 +410,10 @@ public final class AudioDeviceSink {
                 if let raw = slot.rawRing {
                     Unmanaged<AudioBroadcastRingBuffer>.fromOpaque(raw).release()
                     slot.rawRing = nil
+                }
+                if let raw = slot.rawAuthorization {
+                    Unmanaged<SinkSwitchAuthorization>.fromOpaque(raw).release()
+                    slot.rawAuthorization = nil
                 }
                 slot.state.store(SinkEdgeSlot.State.empty.rawValue, ordering: .relaxed)
             }
@@ -401,7 +477,14 @@ public final class AudioDeviceSink {
     }
 
     public var callbackCount: UInt64 {
-        renderState?.callbacks.load(ordering: .relaxed) ?? 0
+        renderState?.callbacks.load(ordering: .acquiring) ?? 0
+    }
+
+    var hasPendingPreparations: Bool {
+        guard let state = renderState else { return false }
+        return slotSourceIDs.keys.contains {
+            state.slots[$0].state.load(ordering: .acquiring) == SinkEdgeSlot.State.prepared.rawValue
+        }
     }
 
     public var hasActiveOrFadingSources: Bool {
@@ -652,6 +735,94 @@ public final class AudioDeviceSink {
         slot.state.store(SinkEdgeSlot.State.active.rawValue, ordering: .releasing)
     }
 
+    /// 准备中的槽与已播放槽隔离，永远不在提交前混入总线。
+    struct PreparedSlot {
+        let index: Int
+        let stateID: ObjectIdentifier
+        let baseline: UInt64
+    }
+
+    func prepareSource(id: String, ring: AudioBroadcastRingBuffer, authorization: SinkSwitchAuthorization,
+                       requiresSourceFrames: Bool) throws -> PreparedSlot {
+        reclaimRetiredSlots()
+        guard let state = renderState, isRunning,
+              let index = state.slots.indices.first(where: { slotSourceIDs[$0] == nil
+                  && state.slots[$0].state.load(ordering: .acquiring) == SinkEdgeSlot.State.empty.rawValue }) else {
+            throw AudioFailure("物理 Sink 尚未运行或没有可准备的混音槽位")
+        }
+        let slot = state.slots[index]
+        slot.reader.reset(sinkSampleRate: state.sampleRate, initialGain: 0)
+        slot.rawRing = Unmanaged.passRetained(ring).toOpaque()
+        slot.rawAuthorization = Unmanaged.passRetained(authorization).toOpaque()
+        slot.preparationEpoch = ring.epoch.load(ordering: .acquiring)
+        slot.preparationFloor = ring.publishedFrames
+        slot.requiresSourceFrames = requiresSourceFrames
+        slot.preparationReady.store(false, ordering: .relaxed)
+        slotSourceIDs[index] = id
+        let baseline = callbackCount
+        slot.state.store(SinkEdgeSlot.State.prepared.rawValue, ordering: .releasing)
+        return PreparedSlot(index: index, stateID: ObjectIdentifier(state), baseline: baseline)
+    }
+
+    func preparedHasCallback(_ binding: PreparedSlot) -> Bool {
+        guard let state = renderState, ObjectIdentifier(state) == binding.stateID, isRunning else { return false }
+        return callbackCount != binding.baseline
+    }
+
+    func preparedIsReady(_ binding: PreparedSlot, ring: AudioBroadcastRingBuffer) -> Bool {
+        guard let state = renderState, ObjectIdentifier(state) == binding.stateID, isRunning,
+              state.outputEnabled.load(ordering: .acquiring), !state.fault.load(ordering: .acquiring),
+              callbackCount != binding.baseline else { return false }
+        let slot = state.slots[binding.index]
+        return slot.state.load(ordering: .acquiring) == SinkEdgeSlot.State.prepared.rawValue
+            && slot.preparationReady.load(ordering: .acquiring)
+            && ring.epoch.load(ordering: .acquiring) == slot.preparationEpoch
+            && ring.active.load(ordering: .acquiring)
+    }
+
+    func promotePrepared(_ binding: PreparedSlot) {
+        guard let state = renderState, ObjectIdentifier(state) == binding.stateID else { return }
+        state.slots[binding.index].state.store(SinkEdgeSlot.State.active.rawValue, ordering: .releasing)
+    }
+
+    func cancelPrepared(_ binding: PreparedSlot) {
+        guard let state = renderState, ObjectIdentifier(state) == binding.stateID else { return }
+        cut(state.slots[binding.index], in: state)
+    }
+
+    func cutSource(id: String) {
+        guard let state = renderState else { return }
+        for (index, current) in slotSourceIDs where current == id { cut(state.slots[index], in: state) }
+    }
+
+    /// 触发正在执行的共享总线丢弃当前未提交块（用于全局安全静音等即时止声场景）。
+    func bumpSafetyRevision() {
+        renderState?.safetyRevision.wrappingAdd(1, ordering: .releasing)
+    }
+
+    /// 全局安全静音硬门控：开启后立刻屏蔽物理输出回调，避免环形缓冲残余帧或捕获淡出尾音继续输出。
+    func setSafetyMuted(_ muted: Bool) {
+        guard let state = renderState else { return }
+        state.safetyMuted.store(muted, ordering: .releasing)
+        if muted {
+            state.safetyRevision.wrappingAdd(1, ordering: .releasing)
+        }
+    }
+
+    private func cut(_ slot: SinkEdgeSlot, in state: SinkRenderState) {
+        var current = slot.state.load(ordering: .acquiring)
+        while current == SinkEdgeSlot.State.active.rawValue || current == SinkEdgeSlot.State.disconnecting.rawValue
+            || current == SinkEdgeSlot.State.prepared.rawValue {
+            let result = slot.state.compareExchange(expected: current, desired: SinkEdgeSlot.State.cut.rawValue,
+                                                     ordering: .acquiringAndReleasing)
+            if result.exchanged {
+                state.safetyRevision.wrappingAdd(1, ordering: .releasing)
+                return
+            }
+            current = result.original
+        }
+    }
+
     /// 请求平滑断开某个 App Source 的输入边（由实时回调完成 20ms 淡出后再通过 CAS 标记退役）。
     public func detachSource(id: String) {
         reclaimRetiredSlots()
@@ -678,6 +849,10 @@ public final class AudioDeviceSink {
                 if let raw = slot.rawRing {
                     Unmanaged<AudioBroadcastRingBuffer>.fromOpaque(raw).release()
                     slot.rawRing = nil
+                }
+                if let raw = slot.rawAuthorization {
+                    Unmanaged<SinkSwitchAuthorization>.fromOpaque(raw).release()
+                    slot.rawAuthorization = nil
                 }
                 slot.state.store(SinkEdgeSlot.State.empty.rawValue, ordering: .releasing)
                 slotSourceIDs.removeValue(forKey: index)

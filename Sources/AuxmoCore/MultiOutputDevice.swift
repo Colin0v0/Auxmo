@@ -170,8 +170,8 @@ public struct MultiOutputHardware {
         }, isAlive: {
             try HAL.read($0, HAL.address(kAudioDevicePropertyDeviceIsAlive), initial: UInt32(0)) != 0
         }, configuration: { id in
-            let composition: CFDictionary = try HAL.read(id, HAL.address(kAudioAggregateDevicePropertyComposition),
-                                                         initial: [:] as CFDictionary)
+            let composition = try HAL.dictionary(id, HAL.address(kAudioAggregateDevicePropertyComposition),
+                                                 operation: "读取系统多输出配置")
             guard let dictionary = composition as? [String: Any] else {
                 throw AudioFailure("系统多输出配置格式不合法")
             }

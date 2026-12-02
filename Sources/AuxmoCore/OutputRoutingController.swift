@@ -68,11 +68,11 @@ private struct OutputPreemptionGuard {
     }
 
     private var takeoverUID: String?
-    private var lastRestoreAt: Date?
+    private var lastRestoreAt: TimeInterval?
 
-    mutating func decide(stealingUID: String, at now: Date) -> Decision {
+    mutating func decide(stealingUID: String, at now: TimeInterval) -> Decision {
         if let lastRestoreAt, takeoverUID == stealingUID,
-           now.timeIntervalSince(lastRestoreAt) < 30 {
+           (now - lastRestoreAt) < 30 {
             reset()
             return .yield("系统默认输出被反复抢占；Auxmo 已跟随真实输出并停止争抢。若为 AirPods，请在蓝牙设置中把“连接到此 Mac”改为“上次连接此 Mac 时”。")
         }
@@ -96,6 +96,13 @@ public final class OutputRoutingController {
     public private(set) var latestSnapshot: SystemAudioSnapshot?
     public var didChange: ((OutputRoutingState) -> Void)?
     public var beforeChanging: (() throws -> Void)?
+    /// 非 nil 只标记系统路由写入的意图；会话层仍须持有对应代的授权，不能据此推断是主动切换。
+    var beforeRouteMutation: ((OutputRoutingIntent?) throws -> Void)?
+
+    private func notifyBeforeChanging(_ requested: OutputRoutingIntent? = nil) throws {
+        try beforeRouteMutation?(requested)
+        try beforeChanging?()
+    }
     /// 只有意外接替、且不在已选范围内的真实输出才静音；选中范围内的剩余成员正常续播。
     public var beforeAdoptingUnexpectedOutput: ((AudioOutput) throws -> Void)?
     private var protectedUnexpectedOutputUID: String?
@@ -103,7 +110,7 @@ public final class OutputRoutingController {
     private struct PendingOutputProtection {
         let output: AudioOutput
         let resumePhase: OutputRoutingPhase
-        let deadline: Date
+        let deadline: TimeInterval
         let confirmed: ConfirmedOutputRoute?
         var timedOut = false
     }
@@ -116,18 +123,23 @@ public final class OutputRoutingController {
     public var isUserSelectingOutput: (() -> Bool)?
     public var retainedRoute: MultiOutputRoute? { resources.route }
     public var hasPendingRelease: Bool { resources.hasPendingRelease }
-    /// 只读观察遇到失效对象时，要求界面以短周期重新枚举。
-    public var hasPendingObservation: Bool { observationDeadline != nil }
+    /// 只读观察遇到失效对象或切换中快照暂不可信时，要求界面撤销旧输出许可并以短周期重新枚举。
+    public var hasPendingObservation: Bool { observationDeadline != nil || observationDeferred }
     /// 短时密集观察后回到正常轮询，长时间离线也不持续占用主线程。
     public func needsFastObservation(at now: Date) -> Bool {
-        observationDeadline.map { now < $0 } == true
+        let current = clockTime(for: now)
+        return observationDeferred || observationDeadline.map { current < $0 } == true
     }
-    private var observationDeadline: Date?
+    private var observationDeadline: TimeInterval?
+    private var observationDeferred = false
     private var recoverableObservationFailure = false
     private let hardware: MultiOutputHardware
     private let resources: MultiOutputDevice
     private let confirmationTimeout: TimeInterval
-    private var deadline: Date?
+    /// 生产环境注入单调时钟（systemUptime），防止系统墙钟被 NTP 回拨时拖长 HAL 等待与旧边续播许可；
+    /// 单元测试未注入时兼容按显式传入的 `at now: Date` 推进。
+    private let monotonicNow: (() -> TimeInterval)?
+    private var deadline: TimeInterval?
     private enum Step {
         case departure(AudioOutput)
         case releasing(AudioOutput)
@@ -136,17 +148,17 @@ public final class OutputRoutingController {
         case startupCleanup(AudioOutput)
         case activation(AudioOutput)
     }
-    private var externalReleaseDeadline: Date?
+    private var externalReleaseDeadline: TimeInterval?
     /// 外部媒体输出短暂换句柄时先等待同一目标恢复，不把一次蓝牙过渡锁成永久失败。
-    private var externalAdoptionDeadline: Date?
+    private var externalAdoptionDeadline: TimeInterval?
     /// 一次显式切换只允许补写一次缺失的默认输出，避免 HAL 半写入后无限重试。
     private var alignmentRequested = false
     /// 组合成员重连时 HAL 可能短暂换句柄；等到期限再报告组合失效。
-    private var routeValidationDeadline: Date?
+    private var routeValidationDeadline: TimeInterval?
     /// 默认输出变化时 HAL 会给整批设备换号，播放进程可能短暂仍报告旧句柄。
-    private var routeHandleSettleDeadline: Date?
+    private var routeHandleSettleDeadline: TimeInterval?
     /// 恢复需要两次相隔至少半秒的可用观察；同一次回调中的重复读取不算重新上线。
-    private var memberRecoverySince: [String: Date] = [:]
+    private var memberRecoverySince: [String: TimeInterval] = [:]
     /// HAL 已停用但仍报告 alive 的成员，必须等到佩戴或离线再上线的正面证据，不能每轮盲目重建。
     private var memberRecoveryRequiresEvidence: Set<String> = []
     /// 默认输出被抢占但真实播放仍在原路由时，恢复一次默认输出，不拆正在工作的会话。
@@ -156,13 +168,93 @@ public final class OutputRoutingController {
     /// 熄屏前正在使用的显示器输出（HDMI/DisplayPort），亮屏回归时允许无感接回。
     private var expectedScreenWakeOutputUID: String?
     /// 亮屏后的豁免仅在一次硬件确认窗口内有效；熄屏本身可以持续任意长时间。
-    private var expectedScreenWakeDeadline: Date?
+    private var expectedScreenWakeDeadline: TimeInterval?
     private var step: Step?
 
-    public init(hardware: MultiOutputHardware, confirmationTimeout: TimeInterval = 3) {
+    public init(hardware: MultiOutputHardware,
+                confirmationTimeout: TimeInterval = 3,
+                monotonicNow: (() -> TimeInterval)? = nil) {
         self.hardware = hardware
         self.resources = MultiOutputDevice(hardware: hardware)
         self.confirmationTimeout = confirmationTimeout
+        self.monotonicNow = monotonicNow
+    }
+
+    private func clockTime(for now: Date) -> TimeInterval {
+        monotonicNow?() ?? now.timeIntervalSinceReferenceDate
+    }
+
+    private enum WearState {
+        case worn
+        case unworn
+        case unknown
+    }
+
+    private struct OutputAuthorization {
+        let output: AudioOutput?
+        let alive: Bool
+        let wear: WearState
+        let authorizedToPlay: Bool
+    }
+
+    /// 唯一设备出声授权判定：显式区分「在线」「已佩戴」「已获准播放」。
+    /// - 离线（!alive）：不可出声；设备真正断开后清除旧的佩戴证据锁存。
+    /// - 在线且明确未佩戴（worn == false）：不可出声，并锁存必须观察到明确佩戴（worn == true）才可恢复。
+    /// - 在线且佩戴状态未知（worn == nil）：若该设备曾摘耳或被 HAL 停用，则继续拒绝出声，绝不把「未知」当作「已戴回」；
+    ///   普通扬声器/USB 设备或从未摘耳的设备则允许播放。
+    /// - 在线且明确佩戴（worn == true）：清除锁存并获准播放。
+    private func evaluateOutputAuthorization(uid: String, in snapshot: SystemAudioSnapshot) throws -> OutputAuthorization {
+        let output = snapshot.outputs.first(where: { $0.uid == uid })
+        let alive = try output.map { try hardware.isAlive($0.id) } ?? false
+        guard let output, alive else {
+            memberRecoveryRequiresEvidence.remove(uid)
+            return OutputAuthorization(output: output, alive: false, wear: .unknown, authorizedToPlay: false)
+        }
+        let wear: WearState
+        switch try hardware.isWorn(output.id) {
+        case .some(true): wear = .worn
+        case .some(false): wear = .unworn
+        case .none: wear = .unknown
+        }
+        switch wear {
+        case .worn:
+            memberRecoveryRequiresEvidence.remove(uid)
+            return OutputAuthorization(output: output, alive: true, wear: .worn, authorizedToPlay: true)
+        case .unworn:
+            memberRecoveryRequiresEvidence.insert(uid)
+            return OutputAuthorization(output: output, alive: true, wear: .unworn, authorizedToPlay: false)
+        case .unknown:
+            let authorized = !memberRecoveryRequiresEvidence.contains(uid)
+            return OutputAuthorization(output: output, alive: true, wear: .unknown, authorizedToPlay: authorized)
+        }
+    }
+
+    /// 单设备统一暂停出口：供主动切换、外部切换、启动观察和稳态摘耳共用。
+    private func suspendSingleOutput(_ output: AudioOutput,
+                                     intent: OutputRoutingIntent,
+                                     notifiesBeforeChanging: Bool,
+                                     in snapshot: SystemAudioSnapshot) throws {
+        if notifiesBeforeChanging { try notifyBeforeChanging() }
+        memberRecoverySince.removeValue(forKey: output.uid)
+        state.configured = intent
+        state.configuredOutputs = [output]
+        state.desired = intent
+        state.confirmed = nil
+        state.unavailableMemberUIDs = [output.uid]
+        state.phase = .awaitingMembers
+        state.error = nil
+        state.warning = nil
+        preemption.reset()
+        warningDeviceUID = nil
+        updateCleanup(snapshot)
+    }
+
+    /// 供会话协调器在切换事务期间查询物理输出是否仍获准播放（在线且未处于未佩戴/待佩戴证据状态）。
+    public func isOutputAuthorizedToPlay(_ output: AudioOutput) -> Bool {
+        guard !memberRecoveryRequiresEvidence.contains(output.uid) else {
+            return (try? hardware.isWorn(output.id)) == true
+        }
+        return (try? hardware.isWorn(output.id)) != false
     }
 
     public func unmanagedOutputs(in snapshot: SystemAudioSnapshot) -> [AudioOutput] {
@@ -206,16 +298,18 @@ public final class OutputRoutingController {
                 state.configuredOutputs = intent.memberUIDs.compactMap { uid in snapshot.outputs.first { $0.uid == uid } }
                 state.unavailableMemberUIDs = []
                 memberRecoverySince.removeAll()
-                memberRecoveryRequiresEvidence.removeAll()
                 state.queued = nil
             }
             if let confirmed = state.confirmed, confirmed.intent == intent,
                state.phase != .failed, state.pendingCleanup.isEmpty,
                snapshot.selectedID == confirmed.output.id,
                snapshot.outputs.contains(where: { $0.id == confirmed.output.id && $0.uid == confirmed.output.uid }),
-               try hardware.selectedSystemOutputID() == confirmed.output.id {
+               try hardware.selectedSystemOutputID() == confirmed.output.id,
+               try (confirmed.aggregate != nil || evaluateOutputAuthorization(uid: confirmed.output.uid, in: snapshot).authorizedToPlay) {
                 // 目标、两条默认输出与资源都已经吻合，不能仅因重复点击而停流和拆建同一路由。
                 if confirmed.aggregate != nil { try resources.validate(snapshot: snapshot) }
+                observationDeadline = nil
+                observationDeferred = false
                 latestSnapshot = snapshot
                 state.desired = intent
                 state.phase = .confirmed
@@ -237,7 +331,7 @@ public final class OutputRoutingController {
             state.warning = nil
             state.phase = .switching
             alignmentRequested = false
-            try beforeChanging?()
+            try notifyBeforeChanging(updatesConfiguration ? intent : nil)
             let selected = snapshot.outputs.first { $0.id == snapshot.selectedID }
             let systemID = try hardware.selectedSystemOutputID()
             let systemOutput = snapshot.outputs.first { $0.id == systemID }
@@ -246,7 +340,7 @@ public final class OutputRoutingController {
                     ? try member(intent.memberUIDs[0], in: snapshot)
                     : try singleOutput(intent.memberUIDs[0], in: snapshot)
                 step = .departure(departure)
-                deadline = now.addingTimeInterval(confirmationTimeout)
+                deadline = clockTime(for: now) + confirmationTimeout
                 try hardware.select(departure.id)
                 state.completedSteps.append("已请求离开旧组合")
                 state.phase = .awaitingHAL
@@ -261,6 +355,7 @@ public final class OutputRoutingController {
     public func suspendForSystemSleep() {
         deadline = nil
         observationDeadline = nil
+        observationDeferred = false
         externalAdoptionDeadline = nil
         externalReleaseDeadline = nil
         routeValidationDeadline = nil
@@ -270,11 +365,12 @@ public final class OutputRoutingController {
 
     /// 系统唤醒后为被休眠打断的在途事务重新授予完整的硬件确认窗口。
     public func resumeFromSystemSleep(at now: Date = Date()) {
+        let current = clockTime(for: now)
         if state.phase.isBusy, step != nil {
-            deadline = now.addingTimeInterval(confirmationTimeout)
+            deadline = current + confirmationTimeout
         }
         if let pending = pendingOutputProtection, !pending.timedOut {
-            let until = now.addingTimeInterval(confirmationTimeout)
+            let until = current + confirmationTimeout
             pendingOutputProtection = PendingOutputProtection(output: pending.output,
                                                               resumePhase: pending.resumePhase,
                                                               deadline: until, confirmed: pending.confirmed)
@@ -291,20 +387,22 @@ public final class OutputRoutingController {
     /// 亮屏时启动有限的回归观察窗口，不允许旧显示器在很久以后凭历史记录绕过意外输出保护。
     public func beginScreenWakeObservation(at now: Date = Date()) {
         guard expectedScreenWakeOutputUID != nil else { return }
-        expectedScreenWakeDeadline = now.addingTimeInterval(confirmationTimeout)
+        expectedScreenWakeDeadline = clockTime(for: now) + confirmationTimeout
     }
 
     /// 监听与周期刷新都只观察同一阶段；迟到的旧路由通知不能确认新的目标。
     public func observe(_ snapshot: SystemAudioSnapshot, at now: Date = Date()) {
-        if let until = expectedScreenWakeDeadline, now >= until {
+        let current = clockTime(for: now)
+        if let until = expectedScreenWakeDeadline, current >= until {
             expectedScreenWakeOutputUID = nil
             expectedScreenWakeDeadline = nil
         }
-        var observationSucceeded = true
-        defer { if observationSucceeded { observationDeadline = nil } }
         do {
             // 先完成提示音输出读取，失败时不能提前提交新快照或替换设备句柄。
+            // 仅在本次读回成功后再清除待观察标记，避免递归 observe 返回时的 defer 误清内部推迟标记。
             let systemSelected = try hardware.selectedSystemOutputID()
+            observationDeadline = nil
+            observationDeferred = false
             latestSnapshot = snapshot
             resources.recordUnmanagedOutputs(in: snapshot)
             state.actualOutput = snapshot.outputs.first { $0.id == snapshot.selectedID }
@@ -324,7 +422,7 @@ public final class OutputRoutingController {
                 switch step {
                 case .releasing:
                     guard try resources.release() else {
-                        if let deadline, now >= deadline { throw AudioFailure("系统未在期限内释放组合设备，请重试释放") }
+                        if let deadline, current >= deadline { throw AudioFailure("系统未在期限内释放组合设备，请重试释放") }
                         updateCleanup(snapshot)
                         return
                     }
@@ -335,7 +433,7 @@ public final class OutputRoutingController {
                     return
                 case .cleanup:
                     guard try resources.cleanupUnmanagedOutputs() else {
-                        if let deadline, now >= deadline { throw AudioFailure("系统未在期限内释放残留组合，请重试释放") }
+                        if let deadline, current >= deadline { throw AudioFailure("系统未在期限内释放残留组合，请重试释放") }
                         updateCleanup(snapshot)
                         return
                     }
@@ -345,7 +443,7 @@ public final class OutputRoutingController {
                     return
                 case .startupCleanup:
                     guard try resources.cleanupUnmanagedOutputs() else {
-                        if let deadline, now >= deadline { throw AudioFailure("系统未在期限内释放残留组合，请重试释放") }
+                        if let deadline, current >= deadline { throw AudioFailure("系统未在期限内释放残留组合，请重试释放") }
                         updateCleanup(snapshot)
                         return
                     }
@@ -364,20 +462,59 @@ public final class OutputRoutingController {
                 case .departure(let output), .activation(let output): target = output
                 case .releasing, .cleanup, .startupCleanup: return
                 }
-                guard snapshot.outputs.contains(where: { $0.id == target.id && $0.uid == target.uid }),
-                      try hardware.isAlive(target.id) else { throw AudioFailure("等待确认的输出已断开") }
-                let mediaMatches = snapshot.selectedID == target.id
-                let systemMatches = systemSelected == target.id
+                var resolvedTarget = target
+                let exactAlive: Bool
+                if snapshot.outputs.contains(where: { $0.id == target.id && $0.uid == target.uid }) {
+                    exactAlive = try hardware.isAlive(target.id)
+                } else {
+                    exactAlive = false
+                }
+                if !exactAlive {
+                    // 蓝牙等设备在系统确认前重排 AudioDeviceID 但 UID 不变且仍在线时，沿同 UID 切换到新句柄，不误判断开。
+                    var replacement: AudioOutput?
+                    if !target.isAggregate {
+                        for candidate in snapshot.outputs where candidate.uid == target.uid && candidate.id != target.id && !candidate.isAggregate {
+                            if try hardware.isAlive(candidate.id) {
+                                replacement = candidate
+                                break
+                            }
+                        }
+                    }
+                    guard let replacement else {
+                        throw AudioFailure("等待确认的输出已断开")
+                    }
+                    if let deadline, current >= deadline {
+                        throw AudioFailure("系统未在期限内确认媒体与提示音输出")
+                    }
+                    resolvedTarget = replacement
+                    alignmentRequested = false
+                    switch step {
+                    case .departure: self.step = .departure(replacement)
+                    case .activation: self.step = .activation(replacement)
+                    case .releasing, .cleanup, .startupCleanup: return
+                    }
+                    if snapshot.selectedID != replacement.id || systemSelected != replacement.id {
+                        try hardware.select(replacement.id)
+                        state.completedSteps.append("已按设备新句柄重新请求目标输出")
+                        observe(try hardware.snapshot(), at: now)
+                        return
+                    }
+                }
+                // 先判截止时间，再验收 HAL 读回：超期后迟到的默认输出匹配绝不能被当作有效确认。
+                if let deadline, clockTime(for: now) >= deadline {
+                    throw AudioFailure("系统未在期限内确认媒体与提示音输出")
+                }
+                let mediaMatches = snapshot.selectedID == resolvedTarget.id
+                let systemMatches = systemSelected == resolvedTarget.id
                 if !(mediaMatches && systemMatches) {
                     // macOS 偶尔只接受其中一条默认输出；确认到单边成功后补齐另一条，仍由后续观察验收。
                     if !alignmentRequested, mediaMatches != systemMatches {
                         alignmentRequested = true
-                        try hardware.select(target.id)
+                        try hardware.select(resolvedTarget.id)
                         state.completedSteps.append("已补齐媒体与提示音输出")
                         observe(try hardware.snapshot(), at: now)
                         return
                     }
-                    if let deadline, now >= deadline { throw AudioFailure("系统未在期限内确认媒体与提示音输出") }
                     updateCleanup(snapshot)
                     return
                 }
@@ -385,15 +522,33 @@ public final class OutputRoutingController {
                 switch step {
                 case .departure:
                     state.completedSteps.append("已确认离开旧组合")
-                    self.step = .releasing(target)
-                    deadline = now.addingTimeInterval(confirmationTimeout)
+                    self.step = .releasing(resolvedTarget)
+                    deadline = clockTime(for: now) + confirmationTimeout
                     observe(snapshot, at: now)
                     return
                 case .releasing, .cleanup, .startupCleanup: return
                 case .activation:
                     if resources.route != nil { try resources.validate(snapshot: snapshot) }
                     guard let intent = state.desired else { throw AudioFailure("路由切换意图丢失") }
-                    state.confirmed = ConfirmedOutputRoute(intent: intent, output: target, aggregate: resources.route)
+                    let singleAuth: OutputAuthorization?
+                    if resources.route == nil {
+                        singleAuth = try evaluateOutputAuthorization(uid: resolvedTarget.uid, in: snapshot)
+                    } else {
+                        singleAuth = nil
+                    }
+                    // 所有 HAL 校验（多设备组校验与佩戴读回）都可能阻塞并跨过截止时间；
+                    // 最终提交状态前必须做最后一次单调时钟复核，绝不确认过期路由。
+                    if let deadline, clockTime(for: now) >= deadline {
+                        throw AudioFailure("系统未在期限内确认媒体与提示音输出")
+                    }
+                    if let singleAuth, !singleAuth.authorizedToPlay {
+                        try suspendSingleOutput(resolvedTarget, intent: intent, notifiesBeforeChanging: true, in: snapshot)
+                        self.step = nil
+                        deadline = nil
+                        drainQueue(at: now)
+                        return
+                    }
+                    state.confirmed = ConfirmedOutputRoute(intent: intent, output: resolvedTarget, aggregate: resources.route)
                     state.phase = .confirmed
                     state.error = nil
                     state.completedSteps.append("已确认目标输出")
@@ -425,8 +580,8 @@ public final class OutputRoutingController {
                             observe(try hardware.snapshot(), at: now)
                             return
                         }
-                        if externalReleaseDeadline == nil { externalReleaseDeadline = now.addingTimeInterval(confirmationTimeout) }
-                        if let until = externalReleaseDeadline, now >= until {
+                        if externalReleaseDeadline == nil { externalReleaseDeadline = current + confirmationTimeout }
+                        if let until = externalReleaseDeadline, current >= until {
                             throw AudioFailure("系统未在期限内释放组合设备，请重试释放")
                         }
                     }
@@ -439,9 +594,9 @@ public final class OutputRoutingController {
                             if error is MultiOutputMembersUnavailable { throw error }
                             // 成员重连期间先观察同一组合，不能把一次蓝牙过渡立即判成永久失败。
                             if routeValidationDeadline == nil {
-                                routeValidationDeadline = now.addingTimeInterval(confirmationTimeout)
+                                routeValidationDeadline = current + confirmationTimeout
                             }
-                            if let until = routeValidationDeadline, now < until {
+                            if let until = routeValidationDeadline, current < until {
                                 updateCleanup(snapshot)
                                 return
                             }
@@ -466,9 +621,9 @@ public final class OutputRoutingController {
                        reportedIDs.allSatisfy({ !presentIDs.contains($0) }) {
                         // 进程仍指着已经不在枚举中的旧句柄：先等 HAL 完成换号，不能把换号当成外部切换。
                         if routeHandleSettleDeadline == nil {
-                            routeHandleSettleDeadline = now.addingTimeInterval(confirmationTimeout)
+                            routeHandleSettleDeadline = current + confirmationTimeout
                         }
-                        if let until = routeHandleSettleDeadline, now < until {
+                        if let until = routeHandleSettleDeadline, current < until {
                             updateCleanup(snapshot)
                             return
                         }
@@ -483,7 +638,7 @@ public final class OutputRoutingController {
                     } else if confirmedAvailable, !userSelecting,
                               localPlayback || (!activeIDs.isEmpty && !Set(activeIDs).isDisjoint(with: routeIDs)) {
                         // Apple 耳机接入时可能只改写默认输出；真实进程仍播放原路由时恢复默认，不动会话。
-                        switch preemption.decide(stealingUID: selectedOutput?.uid ?? "", at: now) {
+                        switch preemption.decide(stealingUID: selectedOutput?.uid ?? "", at: current) {
                         case .restore:
                             state.actualOutput = confirmed.output
                             try hardware.select(confirmed.output.id)
@@ -503,16 +658,16 @@ public final class OutputRoutingController {
                         preemption.reset()
                     }
                     // 媒体已经离开旧路由，先停止旧会话；随后只围绕真实媒体设备收尾。
-                    try beforeChanging?()
+                    try notifyBeforeChanging()
                     guard let actual = state.actualOutput, !actual.isAggregate,
                           try hardware.isAlive(actual.id) else {
                         if let actual = state.actualOutput, !actual.isAggregate,
                            externalAdoptionDeadline == nil {
-                            externalAdoptionDeadline = now.addingTimeInterval(confirmationTimeout)
+                            externalAdoptionDeadline = current + confirmationTimeout
                             updateCleanup(snapshot)
                             return
                         }
-                        if let until = externalAdoptionDeadline, now < until {
+                        if let until = externalAdoptionDeadline, current < until {
                             updateCleanup(snapshot)
                             return
                         }
@@ -539,7 +694,16 @@ public final class OutputRoutingController {
                     let canReleaseOldGroup = resources.route != nil && systemSelected != resources.route?.deviceID
                     let oldGroupReleased = canReleaseOldGroup ? try resources.release() : false
                     if canReleaseOldGroup && !oldGroupReleased {
-                        externalReleaseDeadline = now.addingTimeInterval(confirmationTimeout)
+                        externalReleaseDeadline = current + confirmationTimeout
+                    }
+                    // 外部切入单设备与主动切换共用同一出声授权判定：切到未佩戴或待佩戴证据的耳机时，不得直接开启播放。
+                    let actualAuth = try evaluateOutputAuthorization(uid: actual.uid, in: snapshot)
+                    if !actualAuth.authorizedToPlay {
+                        try suspendSingleOutput(actual, intent: .single(actual.uid), notifiesBeforeChanging: false, in: snapshot)
+                        if oldGroupReleased {
+                            observe(try hardware.snapshot(), at: now)
+                        }
+                        return
                     }
                     state.desired = nil
                     state.configured = nil
@@ -563,12 +727,17 @@ public final class OutputRoutingController {
                     request(.single(actual.uid), at: now)
                     return
                 }
-                // 启动时只观察既有媒体输出，不要求用户把系统提示音也改到同一台设备。
+                // 启动时只观察既有媒体输出，不要求用户把系统提示音也改到同一台设备；同样经过统一出声授权判定。
+                let actualAuth = try evaluateOutputAuthorization(uid: actual.uid, in: snapshot)
+                if !actualAuth.authorizedToPlay {
+                    try suspendSingleOutput(actual, intent: .single(actual.uid), notifiesBeforeChanging: false, in: snapshot)
+                    return
+                }
                 state.confirmed = ConfirmedOutputRoute(intent: .single(actual.uid), output: actual, aggregate: nil)
                 if !resources.unmanagedOutputs(in: snapshot).isEmpty {
                     // 媒体和提示音都已经是真实设备时，只清理上一进程遗留的聚合，不改写任何真实默认输出。
                     step = .startupCleanup(actual)
-                    deadline = now.addingTimeInterval(confirmationTimeout)
+                    deadline = current + confirmationTimeout
                     state.phase = .awaitingHAL
                     guard try resources.cleanupUnmanagedOutputs() else {
                         updateCleanup(snapshot)
@@ -588,8 +757,7 @@ public final class OutputRoutingController {
             if !state.phase.isBusy, let failure = error as? AudioFailure,
                let status = failure.status, HAL.isMissingObjectStatus(status),
                failure.message.hasPrefix("读取音频") || failure.message.hasPrefix("查询音频") {
-                observationSucceeded = false
-                if observationDeadline == nil { observationDeadline = now.addingTimeInterval(confirmationTimeout) }
+                if observationDeadline == nil { observationDeadline = current + confirmationTimeout }
                 // 被动观察没有执行切换写入，设备离线多久都不是需要打扰用户的操作失败。
                 // 后续周期刷新仍会读取真实状态，不会依靠旧句柄继续执行操作。
                 return
@@ -620,6 +788,7 @@ public final class OutputRoutingController {
     }
 
     private func activate(_ intent: OutputRoutingIntent, at now: Date) throws {
+        let current = clockTime(for: now)
         let snapshot = try hardware.snapshot()
         resources.recordUnmanagedOutputs(in: snapshot)
         guard try resources.cleanupUnmanagedOutputs() else {
@@ -627,7 +796,7 @@ public final class OutputRoutingController {
                 ? try member(intent.memberUIDs[0], in: snapshot)
                 : try singleOutput(intent.memberUIDs[0], in: snapshot)
             step = .cleanup(cleanupTarget)
-            deadline = now.addingTimeInterval(confirmationTimeout)
+            deadline = current + confirmationTimeout
             state.phase = .awaitingHAL
             return
         }
@@ -643,7 +812,7 @@ public final class OutputRoutingController {
                 : try singleOutput(intent.memberUIDs[0], in: snapshot)
         }
         step = .activation(target)
-        deadline = now.addingTimeInterval(confirmationTimeout)
+        deadline = current + confirmationTimeout
         let systemSelected = try hardware.selectedSystemOutputID()
         if snapshot.selectedID != target.id || systemSelected != target.id {
             try hardware.select(target.id)
@@ -661,7 +830,7 @@ public final class OutputRoutingController {
         do {
             try beforeAdoptingUnexpectedOutput(output)
         } catch let pending as AudioDeviceMutePending where pending.deviceID == output.id && pending.muted {
-            let until = now.addingTimeInterval(confirmationTimeout)
+            let until = clockTime(for: now) + confirmationTimeout
             pendingOutputProtection = PendingOutputProtection(output: output, resumePhase: state.phase,
                                                               deadline: until, confirmed: state.confirmed)
             deadline = until
@@ -677,6 +846,7 @@ public final class OutputRoutingController {
     /// 不重发 mute、不 sleep、不选择其他设备；过渡期间保持应用重放暂停，直到准确目标确认。
     private func observeOutputProtection(in snapshot: SystemAudioSnapshot, at now: Date) throws -> Bool {
         guard let pending = pendingOutputProtection else { return false }
+        let current = clockTime(for: now)
         let isStillAlive: Bool
         if let actual = state.actualOutput,
            actual.id == pending.output.id, actual.uid == pending.output.uid {
@@ -703,7 +873,7 @@ public final class OutputRoutingController {
             state.completedSteps.append("已确认意外输出静音")
             return false
         }
-        if now >= pending.deadline, !pending.timedOut {
+        if current >= pending.deadline, !pending.timedOut {
             // 期限只结束快速等待。保留准确设备与原路由上下文，允许迟到的真实读回完成本次请求。
             // 未确认时继续暂停应用，既不重发静音，也不把设备未静音伪装成成功。
             var expired = pending
@@ -758,6 +928,7 @@ public final class OutputRoutingController {
 
     public func observationFailed(_ error: Error) {
         observationDeadline = nil
+        observationDeferred = false
         // 已经失败的明确操作必须保留原始原因；随后发生的轮询错误没有资格覆盖或清除它。
         if state.phase == .failed, !recoverableObservationFailure {
             latestSnapshot = nil
@@ -774,14 +945,19 @@ public final class OutputRoutingController {
     }
 
     /// 仅在已有切换期限内等待 HAL 枚举收敛；不延长期限，不重发硬件写入，不确认旧快照。
+    /// 推迟期间同步置位 hasPendingObservation，确保上层无论是否直接捕获异常都能立刻撤销旧输出播放许可。
     public func deferPendingObservation(_ error: Error, at now: Date) -> Bool {
+        let current = clockTime(for: now)
         guard error is AudioSnapshotPending, state.phase.isBusy,
-              let deadline, now < deadline else { return false }
+              let deadline, current < deadline else { return false }
         state.phase = .awaitingHAL
+        observationDeferred = true
         return true
     }
 
     private func fail(_ error: Error, snapshot: SystemAudioSnapshot?, systemOutputID: AudioDeviceID? = nil, at now: Date) {
+        observationDeadline = nil
+        observationDeferred = false
         pendingOutputProtection = nil
         externalAdoptionDeadline = nil
         latestSnapshot = snapshot
@@ -823,33 +999,84 @@ public final class OutputRoutingController {
 
     /// 只在用户已经勾选的设备集合内继续播放，不选替代设备，也不把系统自动切走当成用户改意图。
     private func reconcileConfiguredMembers(_ snapshot: SystemAudioSnapshot, at now: Date) throws -> Bool {
-        guard let configured = state.configured, configured.isSimultaneous,
-              state.confirmed?.intent.isSimultaneous == true || state.phase == .awaitingMembers else { return false }
+        if let configured = state.configured, configured.isSimultaneous,
+           state.confirmed?.intent.isSimultaneous == true || state.phase == .awaitingMembers {
+            return try reconcileSimultaneousMembers(configured, in: snapshot, at: now)
+        }
+        return try reconcileSingleOutputWear(in: snapshot, at: now)
+    }
+
+    /// 单设备模式下与主动/外部切换共用同一出声授权判定：
+    /// 耳机在线但未佩戴（或摘耳后传感器变为未知）时绝不放行播放，须看到明确佩戴证据并稳定 0.5 秒后再恢复。
+    private func reconcileSingleOutputWear(in snapshot: SystemAudioSnapshot, at now: Date) throws -> Bool {
+        let current = clockTime(for: now)
+        if state.phase == .awaitingMembers,
+           let configured = state.configured, !configured.isSimultaneous,
+           let uid = configured.memberUIDs.first {
+            let auth = try evaluateOutputAuthorization(uid: uid, in: snapshot)
+            if auth.authorizedToPlay {
+                if let since = memberRecoverySince[uid], (current - since) >= 0.5 {
+                    memberRecoverySince.removeValue(forKey: uid)
+                    state.unavailableMemberUIDs = []
+                    performRequest(.single(uid), at: now, updatesConfiguration: false)
+                    return true
+                }
+                if memberRecoverySince[uid] == nil { memberRecoverySince[uid] = current }
+                state.unavailableMemberUIDs = [uid]
+                updateCleanup(snapshot)
+                return true
+            }
+            memberRecoverySince.removeValue(forKey: uid)
+            state.unavailableMemberUIDs = [uid]
+            if let actual = state.actualOutput, !actual.isAggregate, actual.uid != uid,
+               try hardware.isAlive(actual.id) {
+                if try protectUnexpectedOutput(actual, allowedUIDs: [uid], at: now) {
+                    observe(try hardware.snapshot(), at: now)
+                    return true
+                }
+            }
+            updateCleanup(snapshot)
+            return true
+        }
+
+        guard let confirmed = state.confirmed, !confirmed.intent.isSimultaneous else {
+            return false
+        }
+        let auth = try evaluateOutputAuthorization(uid: confirmed.output.uid, in: snapshot)
+        guard auth.alive, !auth.authorizedToPlay, let output = auth.output else {
+            return false
+        }
+
+        try suspendSingleOutput(output, intent: .single(output.uid), notifiesBeforeChanging: true, in: snapshot)
+        if let actual = state.actualOutput, !actual.isAggregate, actual.uid != output.uid,
+           try hardware.isAlive(actual.id) {
+            if try protectUnexpectedOutput(actual, allowedUIDs: [output.uid], at: now) {
+                observe(try hardware.snapshot(), at: now)
+                return true
+            }
+        }
+        return true
+    }
+
+    private func reconcileSimultaneousMembers(_ configured: OutputRoutingIntent,
+                                              in snapshot: SystemAudioSnapshot,
+                                              at now: Date) throws -> Bool {
+        let current = clockTime(for: now)
         var available: [String] = []
         var unavailable: [String] = []
         for uid in configured.memberUIDs {
-            let output = snapshot.outputs.first(where: { $0.uid == uid })
-            let alive = try output.map { try hardware.isAlive($0.id) } ?? false
-            let worn: Bool?
-            if let output, alive { worn = try hardware.isWorn(output.id) }
-            else { worn = nil }
-            if alive, worn != false {
-                if memberRecoveryRequiresEvidence.contains(uid), worn != true {
-                    unavailable.append(uid)
-                    continue
-                }
-                memberRecoveryRequiresEvidence.remove(uid)
+            let auth = try evaluateOutputAuthorization(uid: uid, in: snapshot)
+            if auth.authorizedToPlay {
                 if state.unavailableMemberUIDs.contains(uid) {
-                    if let since = memberRecoverySince[uid], now.timeIntervalSince(since) >= 0.5 {
+                    if let since = memberRecoverySince[uid], (current - since) >= 0.5 {
                         available.append(uid)
                     } else {
-                        if memberRecoverySince[uid] == nil { memberRecoverySince[uid] = now }
+                        if memberRecoverySince[uid] == nil { memberRecoverySince[uid] = current }
                         unavailable.append(uid)
                     }
                 } else { available.append(uid) }
             } else {
                 memberRecoverySince.removeValue(forKey: uid)
-                memberRecoveryRequiresEvidence.remove(uid)
                 unavailable.append(uid)
             }
         }
@@ -865,7 +1092,7 @@ public final class OutputRoutingController {
         }
         guard !available.isEmpty else {
             if state.phase != .awaitingMembers {
-                try beforeChanging?()
+                try notifyBeforeChanging()
                 state.confirmed = nil
                 state.desired = configured
                 state.phase = .awaitingMembers
@@ -887,7 +1114,7 @@ public final class OutputRoutingController {
             if let actual = state.actualOutput, !actual.isAggregate,
                !configured.memberUIDs.contains(actual.uid), try hardware.isAlive(actual.id) {
                 // 即使仍有合法成员，也先静音系统临时选中的组外出口；合法成员本身绝不静音。
-                try beforeChanging?()
+                try notifyBeforeChanging()
                 if try protectUnexpectedOutput(actual, allowedUIDs: configured.memberUIDs, at: now) {
                     observe(try hardware.snapshot(), at: now)
                     return true
@@ -903,7 +1130,7 @@ public final class OutputRoutingController {
             if confirmed.aggregate != nil { try resources.validate(snapshot: snapshot) }
             step = .activation(confirmed.output)
             state.desired = confirmed.intent
-            deadline = now.addingTimeInterval(confirmationTimeout)
+            deadline = current + confirmationTimeout
             state.phase = .awaitingHAL
             try hardware.select(confirmed.output.id)
             observe(try hardware.snapshot(), at: now)
@@ -967,7 +1194,7 @@ public final class OutputRoutingController {
                state.phase != .failed {
                 // 稳态、创建后校验、激活确认三个入口都回到同一成员续播流程，不能各自锁存失败。
                 do {
-                    if state.confirmed != nil { try beforeChanging?() }
+                    if state.confirmed != nil { try notifyBeforeChanging() }
                     for uid in unavailable.memberUIDs {
                         memberRecoverySince.removeValue(forKey: uid)
                         if let output = snapshot.outputs.first(where: { $0.uid == uid }),

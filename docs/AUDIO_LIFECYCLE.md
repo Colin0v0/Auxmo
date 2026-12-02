@@ -2,14 +2,25 @@
 
 ## 职责
 
-- `AuxmoAudioEngine`：统一管理所有应用 `AudioAppSource` 与按物理设备共享的 `AudioDeviceSink` 混音总线，执行无锁环形缓冲分发、自适应漂移重采样与 20ms 交叉淡入淡出。
-- `AudioGraphPlanner`：纯函数式拓扑编译器，根据硬件快照、进程表与用户意图生成不可变音频图计划及结构化 `AudioRouteExplanation`，并硬性剔除本进程防止回授。
+- `AudioSessionCoordinator`：持有生产会话与待释放资源的记录，执行 Planner 的会话指令；按设备身份差异指挥引擎迁移或释放 Sink。`AppModel` 提交意图和读回事实，并呈现协调结果。
+- `AuxmoAudioEngine`：执行 Source 与共享物理 Sink 的底层操作。写入设备清单不触发 IOProc 变更；实时回调、广播环、重采样与 20ms 淡化保持原实现。
+- `AudioGraphPlanner`：纯函数式拓扑编译器，根据硬件快照、进程表与用户意图同时生成会话指令、目标拓扑和 `AudioRouteExplanation`。图中没有播放边不等于停止 Tap：当路由暂时无法确认时，保留已有来源静音。进程组含本进程时拒绝接管，防止回授。
+- `OutputRoutingController`：仍独占媒体／提示音默认输出写入和公共组合资源；生产路由变化通过协调器通知会话层，保持 HAL 读回和清理状态。
 - `ProcessAudioSession` / `EngineApplicationSession`：验证进程和目标路由，保留用户增益、静音及音效，决定何时启动、暂停和停止。
 - `ProcessAudioResources` / `AudioAppSource` / `AudioDeviceSink`：分别持有捕获侧 tap/私有聚合与输出侧物理设备 IOProc 及回调上下文，严格按阶段创建与释放。
 - `ProcessAudioHardware` / `AudioSourceHardware` / `AudioSinkHardware`：HAL 调用边界。生产使用真实 API，测试只替换这些调用，执行相同引擎与会话代码。
 - `ApplicationTermination`：区分退出完成、等待系统确认和真实失败。单调时钟限定三秒等待，不延长期限。
 
 tap 描述更新统一写入公开的 `kAudioTapPropertyDescription` 属性，直接检查 C API 返回的 OSStatus；不依赖新版 SDK 才有的 Swift 错误包装字段，也不按系统版本选择其他实现。
+
+## 0.5.5 控制面与三段式切换事务
+
+- **Phase 1（单一控制面）**：`AudioSessionCoordinator` 统一接管会话所有权、图计划执行与物理 Sink 迁移/回收；`AppModel` 降格为意图入口与只读状态发布。
+- **Phase 2（`准备 → 确认目标可用 → 提交 / 回滚 / 取消` 事务）**：
+  - 仅 Auxmo 内用户显式发起的单设备主动切换在旧设备仍在线、身份未变且未处于全局静音时获准 `.keepPreviousUntilReady`；被动脱离、摘耳、拔线、睡眠、全局安全静音、快照失信、公共聚合拆建以及多设备组内任何排除旧设备的路由变化均强制走 `.suspendImmediately` 硬切断。
+  - 候选边以 `.prepared` 静音状态挂接目标 Sink，必须同时观察到当代硬件输出回调与该边本代捕获帧就绪后，才通过共享 `SinkSwitchAuthorization` 原子提交；首版回调准备预算为 1 秒（由单调/注入时钟控制），超时或失败自动回滚并清理未提交候选 Sink，不将单次事务失败升级为逐应用永久锁存。
+  - 诊断快照与事件日志按事务代际记录 `prepare`、`firstCallback`、`commit`、`rollback`、`cancelled` 及耗时。
+- **Phase 3（对抗回归验证）**：内存 HAL + 假时钟测试覆盖首回调/逐边证据、失败与超时回滚、200ms 内 `A → B → C` 快速连切取消、切换中拔线/睡眠/一键静音硬切断、48kHz ↔ 44.1kHz 捕获格式重建及 100 次连续失败零泄漏压测。
 
 ## 资源状态
 

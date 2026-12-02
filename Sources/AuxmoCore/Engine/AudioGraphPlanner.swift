@@ -15,6 +15,7 @@ public struct AudioEngineWorld {
     public var audioSnapshot: SystemAudioSnapshot?
     public var confirmedRoute: ConfirmedOutputRoute?
     public var multiOutputRoute: MultiOutputRoute?
+    public var preserveContinuousSessionsDuringSwitch: Bool
     public var routingBusy: Bool
     public var routingFailed: Bool
     public var configuredMemberUIDs: [String]
@@ -26,6 +27,7 @@ public struct AudioEngineWorld {
     public var effectiveEffects: [String: AppAudioEffectSettings]
     public var existingSessionModes: [String: ApplicationAudioMode]
     public var cleanupErrorIDs: Set<String>
+    public var continuousSessionIDs: Set<String>
 
     public init(excludedPID: Int32 = getpid(),
                 captureAccess: SystemAudioCaptureAccess = .authorized,
@@ -39,6 +41,7 @@ public struct AudioEngineWorld {
                 audioSnapshot: SystemAudioSnapshot? = nil,
                 confirmedRoute: ConfirmedOutputRoute? = nil,
                 multiOutputRoute: MultiOutputRoute? = nil,
+                preserveContinuousSessionsDuringSwitch: Bool = false,
                 routingBusy: Bool = false,
                 routingFailed: Bool = false,
                 configuredMemberUIDs: [String] = [],
@@ -49,7 +52,8 @@ public struct AudioEngineWorld {
                 storedRoutes: [String: AppAudioRoute] = [:],
                 effectiveEffects: [String: AppAudioEffectSettings] = [:],
                 existingSessionModes: [String: ApplicationAudioMode] = [:],
-                cleanupErrorIDs: Set<String> = []) {
+                cleanupErrorIDs: Set<String> = [],
+                continuousSessionIDs: Set<String> = []) {
         self.excludedPID = excludedPID
         self.captureAccess = captureAccess
         self.routeConfigurationAvailable = routeConfigurationAvailable
@@ -62,6 +66,7 @@ public struct AudioEngineWorld {
         self.audioSnapshot = audioSnapshot
         self.confirmedRoute = confirmedRoute
         self.multiOutputRoute = multiOutputRoute
+        self.preserveContinuousSessionsDuringSwitch = preserveContinuousSessionsDuringSwitch
         self.routingBusy = routingBusy
         self.routingFailed = routingFailed
         self.configuredMemberUIDs = configuredMemberUIDs
@@ -73,6 +78,7 @@ public struct AudioEngineWorld {
         self.effectiveEffects = effectiveEffects
         self.existingSessionModes = existingSessionModes
         self.cleanupErrorIDs = cleanupErrorIDs
+        self.continuousSessionIDs = continuousSessionIDs
     }
 }
 
@@ -90,6 +96,7 @@ public enum AudioGraphPlanner {
 
     public static func compile(_ world: AudioEngineWorld) -> AudioGraphPlan {
         var sources: [String: PlannedSourceNode] = [:]
+        var directives: [String: AudioSessionDirective] = [:]
         var explanations: [String: AudioRouteExplanation] = [:]
         var edges: [PlannedRouteEdge] = []
         var sinkSources: [String: [String]] = [:]
@@ -117,6 +124,7 @@ public enum AudioGraphPlanner {
             let sanitizedGroup = app.group.flatMap { sanitizeGroup($0, excludedPID: world.excludedPID) }
 
             if world.cleanupErrorIDs.contains(app.id) {
+                directives[app.id] = .keep
                 explanations[app.id] = AudioRouteExplanation(
                     applicationID: app.id,
                     bundleID: app.bundleID,
@@ -135,6 +143,7 @@ public enum AudioGraphPlanner {
             }
 
             guard world.routeConfigurationAvailable else {
+                directives[app.id] = .preserveMuted
                 explanations[app.id] = AudioRouteExplanation(
                     applicationID: app.id,
                     bundleID: app.bundleID,
@@ -153,6 +162,7 @@ public enum AudioGraphPlanner {
             }
 
             guard world.captureAccess.allowsApplicationAudio else {
+                directives[app.id] = .release(.ordinary)
                 explanations[app.id] = AudioRouteExplanation(
                     applicationID: app.id,
                     bundleID: app.bundleID,
@@ -175,6 +185,9 @@ public enum AudioGraphPlanner {
                   !world.routingFailed,
                   let confirmed = world.confirmedRoute,
                   world.processReadError == nil else {
+                // 迁移阶段保留旧版已有的连续切换路径；明确授权与撤销在 Phase 2 收口。
+                directives[app.id] = world.routingBusy && world.preserveContinuousSessionsDuringSwitch
+                    && world.continuousSessionIDs.contains(app.id) ? .keep : .preserveMuted
                 explanations[app.id] = AudioRouteExplanation(
                     applicationID: app.id,
                     bundleID: app.bundleID,
@@ -197,9 +210,9 @@ public enum AudioGraphPlanner {
                 let nodes: [AudioEngineNodeKind] = (sanitizedGroup != nil && state.failure == nil && !world.hasMixerConflict)
                     ? [.sourceTap, .gainMute]
                     : (world.existingSessionModes[app.id] == .mixing ? [.sourceTap] : [])
-                if let group = sanitizedGroup, state.failure == nil, !world.hasMixerConflict {
+                if let group = sanitizedGroup, (state.failure == nil && !world.hasMixerConflict || world.existingSessionModes[app.id] == .mixing) {
                     let route = ApplicationPlaybackRoute.single(confirmed.output)
-                    sources[app.id] = PlannedSourceNode(
+                    let source = PlannedSourceNode(
                         applicationID: app.id,
                         group: group,
                         mode: .mixing,
@@ -212,6 +225,10 @@ public enum AudioGraphPlanner {
                         targetSinkUIDs: [],
                         isPlaying: app.isRunningOutput
                     )
+                    sources[app.id] = source
+                    directives[app.id] = .apply(source)
+                } else {
+                    directives[app.id] = .preserveMuted
                 }
                 explanations[app.id] = AudioRouteExplanation(
                     applicationID: app.id,
@@ -234,6 +251,9 @@ public enum AudioGraphPlanner {
                 guard let multi = world.multiOutputRoute,
                       multi.deviceID == confirmed.output.id,
                       multi.uid == confirmed.output.uid else {
+                    directives[app.id] = state.managed
+                        ? .release(.failure("当前组合输出没有可用的 Auxmo 路由，请结束组合后重新应用。"))
+                        : .release(.ordinary)
                     explanations[app.id] = AudioRouteExplanation(
                         applicationID: app.id,
                         bundleID: app.bundleID,
@@ -260,6 +280,7 @@ public enum AudioGraphPlanner {
             if world.effectsEnabled, !world.effectConfigurationAvailable,
                !state.managed, !requiresRouting,
                world.existingSessionModes[app.id] == .mixing {
+                directives[app.id] = .preserveMuted
                 explanations[app.id] = AudioRouteExplanation(
                     applicationID: app.id,
                     bundleID: app.bundleID,
@@ -286,6 +307,7 @@ public enum AudioGraphPlanner {
                 requiresSafetyMute: requiresSafetyMute
             ) else {
                 if state.failure != nil {
+                    directives[app.id] = .preserveMuted
                     explanations[app.id] = AudioRouteExplanation(
                         applicationID: app.id,
                         bundleID: app.bundleID,
@@ -301,6 +323,7 @@ public enum AudioGraphPlanner {
                         summary: state.failure ?? "应用音频链路已暂停，等待重新应用"
                     )
                 } else {
+                    directives[app.id] = .release(.ordinary)
                     let passthroughSinks = app.isRunningOutput ? defaultSinkUIDs : []
                     explanations[app.id] = AudioRouteExplanation(
                         applicationID: app.id,
@@ -323,6 +346,7 @@ public enum AudioGraphPlanner {
             }
 
             if mode == .mixing, state.managed, state.boundOutputUID != confirmed.output.uid {
+                directives[app.id] = .release(.outputChanged)
                 explanations[app.id] = AudioRouteExplanation(
                     applicationID: app.id,
                     bundleID: app.bundleID,
@@ -341,6 +365,7 @@ public enum AudioGraphPlanner {
             }
 
             guard !world.hasMixerConflict else {
+                directives[app.id] = .release(.mixerConflict)
                 explanations[app.id] = AudioRouteExplanation(
                     applicationID: app.id,
                     bundleID: app.bundleID,
@@ -359,6 +384,7 @@ public enum AudioGraphPlanner {
             }
 
             guard let group = sanitizedGroup else {
+                directives[app.id] = app.group == nil ? .release(.ordinary) : .preserveMuted
                 explanations[app.id] = AudioRouteExplanation(
                     applicationID: app.id,
                     bundleID: app.bundleID,
@@ -390,7 +416,19 @@ public enum AudioGraphPlanner {
                 } else {
                     sinkUIDs = []
                 }
-                sources[app.id] = PlannedSourceNode(
+                // 不让拓扑只展示在线子集、执行却悄悄尝试图中没有的重放边。
+                if mode == .mixing, sinkUIDs.count != playbackRoute.playbackDeviceUIDs.count {
+                    directives[app.id] = .preserveMuted
+                    explanations[app.id] = AudioRouteExplanation(
+                        applicationID: app.id, bundleID: app.bundleID, disposition: .suspendedTransition,
+                        rule: rule, sourceTapDeviceUID: nil, requestedSinkUIDs: playbackRoute.playbackDeviceUIDs,
+                        activeSinkUIDs: [], unavailableSinkUIDs: playbackRoute.playbackDeviceUIDs.filter { physicalByUID[$0] == nil },
+                        activeNodes: world.existingSessionModes[app.id] == .mixing ? [.sourceTap] : [],
+                        effectiveGain: state.gain, effectivelyMuted: true, summary: "等待确认目标物理输出，保留来源静音"
+                    )
+                    continue
+                }
+                let source = PlannedSourceNode(
                     applicationID: app.id,
                     group: group,
                     mode: mode,
@@ -403,6 +441,8 @@ public enum AudioGraphPlanner {
                     targetSinkUIDs: sinkUIDs,
                     isPlaying: app.isRunningOutput
                 )
+                sources[app.id] = source
+                directives[app.id] = .apply(source)
                 let activeNodes = AudioEngineNodeKind.activeChain(
                     mode: mode,
                     effect: mode == .mixing ? effect : nil,
@@ -447,6 +487,7 @@ public enum AudioGraphPlanner {
                     )
                 }
             } catch {
+                directives[app.id] = .release(.failure(error.localizedDescription))
                 explanations[app.id] = AudioRouteExplanation(
                     applicationID: app.id,
                     bundleID: app.bundleID,
@@ -474,7 +515,8 @@ public enum AudioGraphPlanner {
             sources: sources,
             sinks: sinks,
             edges: edges.sorted { ($0.sourceID, $0.sinkUID) < ($1.sourceID, $1.sinkUID) },
-            explanations: explanations
+            explanations: explanations,
+            sessionDirectives: directives
         )
     }
 

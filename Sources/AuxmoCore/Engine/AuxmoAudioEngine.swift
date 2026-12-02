@@ -13,12 +13,17 @@ public final class AuxmoAudioEngine {
     private let ringCapacityFrames: Int
     private let idleReclaimDelayNanoseconds: UInt64
 
+    private struct WeakSession {
+        weak var value: EngineApplicationSession?
+    }
+
     private var physicalOutputs: [String: AudioOutput] = [:]
     private var sinks: [String: AudioDeviceSink] = [:]
-    private var activeSources: [ObjectIdentifier: EngineApplicationSession] = [:]
+    private var activeSources: [ObjectIdentifier: WeakSession] = [:]
     private var idleReclaimTask: Task<Void, Never>?
     private var idleReclaimToken: UInt64 = 0
     private var isShuttingDown = false
+    private(set) var isGlobalSafetyMuted = false
     public private(set) var latestPlan: AudioGraphPlan = .empty
     public private(set) var latestPlanDiff: AudioGraphPlanDiff = .empty
 
@@ -45,46 +50,26 @@ public final class AuxmoAudioEngine {
                   idleReclaimDelayNanoseconds: idleReclaimDelayNanoseconds)
     }
 
-    /// 同步当前系统已枚举的真实硬件输出表：
-    /// 1) 已离线的物理设备立即强制停掉其 Sink（不再干等不可能到来的淡出回调）；
-    /// 2) 同 UID 分配了新 HAL 句柄的在线设备原地迁移 Sink 并保留全部活跃边；
-    /// 3) 回收已完成淡出的空闲物理 Sink。
+    /// 只登记已观测的设备身份，不在枚举路径中触碰仍归会话使用的 IOProc。
     public func updatePhysicalOutputs(_ outputs: [AudioOutput]) {
-        var map: [String: AudioOutput] = [:]
-        for output in outputs where !output.isAggregate {
-            map[output.uid] = output
-        }
-        physicalOutputs = map
-        for (uid, sink) in Array(sinks) {
-            if let latest = map[uid] {
-                if !sink.isReleased, sink.output.id != latest.id {
-                    _ = try? sink.startIfNeeded(updatedOutput: latest)
-                }
-            } else {
-                // 设备已断开，Core Audio 不会再调用其回调完成淡出，直接停止并回收避免僵尸 IOProc 泄漏。
-                do {
-                    try sink.stop()
-                    sinks.removeValue(forKey: uid)
-                } catch {
-                    sink.silence()
-                }
-            }
-        }
-        _ = try? releaseIdleSinks()
+        physicalOutputs = Dictionary(outputs.filter { !$0.isAggregate }.map { ($0.uid, $0) },
+                                     uniquingKeysWith: { _, latest in latest })
     }
 
-    /// 休眠前主动停止全部物理 Sink IOProc，避免音频线程在硬件掉电期间持续回调或残存僵尸句柄。
-    public func forceStopAllSinksForSleep() {
-        idleReclaimTask?.cancel()
-        idleReclaimTask = nil
-        for (uid, sink) in Array(sinks) {
-            do {
-                try sink.stop()
-                sinks.removeValue(forKey: uid)
-            } catch {
-                sink.silence()
-            }
-        }
+    /// 控制面按身份决定迁移或回收，引擎只负责精确执行并保留未释放的 IOProc。
+    var boundPhysicalOutputs: [AudioOutput] { sinks.values.map(\.output) }
+
+    func migrateSink(to output: AudioOutput) throws {
+        guard let sink = sinks[output.uid], !sink.isReleased, !sink.activeSourceIDs.isEmpty else { return }
+        try sink.startIfNeeded(updatedOutput: output)
+        sink.setSafetyMuted(isGlobalSafetyMuted)
+    }
+
+    func retireSink(uid: String) throws {
+        guard let sink = sinks[uid] else { return }
+        // stop 先关闭回调的输出门控。注销失败时继续持有旧句柄，下次从失败点推进。
+        try sink.stop()
+        sinks.removeValue(forKey: uid)
     }
 
     @discardableResult
@@ -111,12 +96,22 @@ public final class AuxmoAudioEngine {
             excludedPID: excludedPID,
             ringCapacityFrames: ringCapacityFrames
         )
-        activeSources[ObjectIdentifier(session)] = session
+        pruneDeadSessions()
+        activeSources[ObjectIdentifier(session)] = WeakSession(value: session)
         return session
     }
 
     fileprivate func unregisterSession(_ session: EngineApplicationSession) {
         activeSources.removeValue(forKey: ObjectIdentifier(session))
+        pruneDeadSessions()
+    }
+
+    private func pruneDeadSessions() {
+        activeSources = activeSources.filter { $0.value.value != nil }
+    }
+
+    var registeredSessionCount: Int {
+        activeSources.values.compactMap(\.value).count
     }
 
     public var activeSinkUIDs: [String] {
@@ -133,7 +128,7 @@ public final class AuxmoAudioEngine {
         let edgeCount = sinkSnapshots.reduce(0) { $0 + $1.activeSourceIDs.count }
         let sortedExplanations = latestPlan.explanations.keys.sorted().compactMap { latestPlan.explanations[$0] }
         return AudioEngineDiagnosticSnapshot(
-            activeSourceCount: activeSources.values.filter { !$0.isReleased }.count,
+            activeSourceCount: activeSources.values.compactMap(\.value).filter { !$0.isReleased }.count,
             activeSinkCount: sinkSnapshots.filter { $0.stage == .running }.count,
             activeEdgeCount: edgeCount,
             sinks: sinkSnapshots,
@@ -167,6 +162,7 @@ public final class AuxmoAudioEngine {
                     sink = created
                 }
                 try sink.startIfNeeded(updatedOutput: targetOutput)
+                sink.setSafetyMuted(isGlobalSafetyMuted)
                 try sink.attachSource(id: sourceKey, ring: ring)
                 attachedNow.append(uid)
             }
@@ -175,11 +171,95 @@ public final class AuxmoAudioEngine {
                 sinks[uid]?.detachSource(id: sourceKey)
             }
             _ = try? releaseIdleSinks()
+            scheduleIdleSinkReclamationIfNeeded()
             throw error
         }
 
         _ = try? releaseIdleSinks()
         scheduleIdleSinkReclamationIfNeeded()
+    }
+
+    struct PreparedEdge {
+        let uid: String
+        let deviceID: AudioDeviceID
+        let sink: AudioDeviceSink
+        let slot: AudioDeviceSink.PreparedSlot
+    }
+
+    fileprivate func prepareEdges(sourceKey: String, ring: AudioBroadcastRingBuffer,
+                                  connected: Set<String>, target: PlannedSourceNode,
+                                  authorization: SinkSwitchAuthorization, requiresFrames: Bool) throws -> [PreparedEdge] {
+        var prepared: [PreparedEdge] = []
+        do {
+            for uid in target.playbackRoute.playbackDeviceUIDs {
+                let output = try resolvePhysicalOutput(uid: uid, fallback: target.nominalOutput)
+                if let sink = sinks[uid], connected.contains(uid), sink.output.id == output.id,
+                   sink.isRunning, sink.hasActiveSource(id: sourceKey) {
+                    try sink.checkHealth()
+                    continue // 未改变的共享边不重复挂接，也不重新淡入。
+                }
+                let sink: AudioDeviceSink
+                if let existing = sinks[uid] {
+                    // 同 UID 换句柄时先切断当前源在旧句柄上的活跃边，避免 startIfNeeded 在提交前把它提前挂成 active。
+                    if existing.output.id != output.id {
+                        existing.cutSource(id: sourceKey)
+                    }
+                    sink = existing
+                } else {
+                    sink = AudioDeviceSink(output: output, hardware: sinkHardware)
+                    sinks[uid] = sink
+                }
+                try sink.startIfNeeded(updatedOutput: output)
+                sink.setSafetyMuted(isGlobalSafetyMuted)
+                let slot = try sink.prepareSource(id: sourceKey, ring: ring, authorization: authorization,
+                                                  requiresSourceFrames: requiresFrames)
+                prepared.append(PreparedEdge(uid: uid, deviceID: output.id, sink: sink, slot: slot))
+            }
+        } catch {
+            cancelPreparedEdges(prepared)
+            throw error
+        }
+        return prepared
+    }
+
+    func cancelPreparedEdges(_ edges: [PreparedEdge]) {
+        for edge in edges { edge.sink.cancelPrepared(edge.slot) }
+        // 独占的新 Sink 无需等回调来证明淡出完成；它从未获准出声。
+        for edge in edges where edge.sink.activeSourceIDs.isEmpty && !edge.sink.hasPendingPreparations {
+            let uid = edge.sink.output.uid
+            if sinks[uid] === edge.sink { _ = try? retireSink(uid: uid) }
+        }
+        _ = try? releaseIdleSinks()
+        scheduleIdleSinkReclamationIfNeeded()
+    }
+
+    fileprivate func commitEdges(_ edges: [PreparedEdge], sourceKey: String,
+                                 old: Set<String>, new: Set<String>, fadePrevious: Bool) {
+        for edge in edges { edge.sink.promotePrepared(edge.slot) }
+        for uid in old.subtracting(new) {
+            if fadePrevious { sinks[uid]?.detachSource(id: sourceKey) }
+            else { sinks[uid]?.cutSource(id: sourceKey) }
+        }
+        scheduleIdleSinkReclamationIfNeeded()
+    }
+
+    fileprivate func cutAllEdges(sourceKey: String) {
+        // 同时撤销已退役路径中尚未完成的淡出；只检查 connected 集合会漏掉这类槽。
+        for sink in sinks.values { sink.cutSource(id: sourceKey) }
+        scheduleIdleSinkReclamationIfNeeded()
+    }
+
+    func setGlobalSafetyMuted(_ muted: Bool) {
+        let wasMuted = isGlobalSafetyMuted
+        isGlobalSafetyMuted = muted
+        if !muted && wasMuted {
+            // 解除全局静音前推进所有活跃捕获源的代际起点，防止静音前残留在环形缓冲里的旧帧被吐出。
+            for entry in activeSources.values {
+                guard let session = entry.value, session.mode == .mixing, session.source.isCapturing else { continue }
+                session.source.ringBuffer.markCaptureStarted(active: true)
+            }
+        }
+        for sink in sinks.values { sink.setSafetyMuted(muted) }
     }
 
     fileprivate func detachAllEdges(sourceKey: String, sinkUIDs: Set<String>) {
@@ -193,7 +273,7 @@ public final class AuxmoAudioEngine {
     private var hasFadingOnlySink: Bool {
         sinks.values.contains { sink in
             sink.reclaimRetiredSlots()
-            return sink.activeSourceIDs.isEmpty && sink.hasActiveOrFadingSources
+            return sink.activeSourceIDs.isEmpty && !sink.hasPendingPreparations && sink.hasActiveOrFadingSources
         }
     }
 
@@ -224,7 +304,7 @@ public final class AuxmoAudioEngine {
                 _ = try? self.releaseIdleSinks()
                 for (uid, sink) in Array(self.sinks) {
                     sink.reclaimRetiredSlots()
-                    guard sink.activeSourceIDs.isEmpty, sink.hasActiveOrFadingSources else {
+                    guard sink.activeSourceIDs.isEmpty, !sink.hasPendingPreparations, sink.hasActiveOrFadingSources else {
                         stalledCallbacks.removeValue(forKey: uid)
                         continue
                     }
@@ -250,7 +330,7 @@ public final class AuxmoAudioEngine {
             guard !Task.isCancelled, let self, !self.isShuttingDown else { return }
             for (uid, sink) in Array(self.sinks) {
                 sink.reclaimRetiredSlots()
-                guard sink.activeSourceIDs.isEmpty, sink.hasActiveOrFadingSources else { continue }
+                guard sink.activeSourceIDs.isEmpty, !sink.hasPendingPreparations, sink.hasActiveOrFadingSources else { continue }
                 if (try? sink.stop()) != nil {
                     self.sinks.removeValue(forKey: uid)
                 }
@@ -265,14 +345,22 @@ public final class AuxmoAudioEngine {
         }
     }
 
+    fileprivate func needsSinkRebind(uid: String, sourceKey: String) -> Bool {
+        guard let sink = sinks[uid], sink.isRunning else { return true }
+        if let latest = physicalOutputs[uid], sink.output.id != latest.id {
+            return true
+        }
+        return !sink.hasActiveSource(id: sourceKey)
+    }
+
     fileprivate func checkSinkHealth(sourceKey: String, sinkUIDs: Set<String>) throws {
         for uid in sinkUIDs {
             guard let sink = sinks[uid] else {
-                throw AudioFailure("目标物理输出未就绪，正在重试连接")
+                throw ApplicationRoutePending(reason: .formatChange, detail: "sink=\(uid) missing")
             }
             try sink.checkHealth()
             guard sink.hasActiveSource(id: sourceKey) else {
-                throw AudioFailure("应用输出边已从目标物理设备断开，正在重新连接")
+                throw ApplicationRoutePending(reason: .formatChange, detail: "sink=\(uid) edge detached")
             }
         }
         _ = try? releaseIdleSinks()
@@ -311,10 +399,31 @@ public final class AuxmoAudioEngine {
         idleReclaimTask?.cancel()
         idleReclaimTask = nil
         var failures: [Error] = []
-        for session in Array(activeSources.values) where !session.isReleased {
+        for (id, entry) in Array(activeSources) {
+            guard let session = entry.value, !session.isReleased else {
+                activeSources.removeValue(forKey: id)
+                continue
+            }
             do { try session.stop() }
             catch { failures.append(error) }
         }
+        pruneDeadSessions()
+        failures.append(contentsOf: stopAllSinks())
+        if !failures.isEmpty {
+            throw AudioResourceFailures(failures, operation: "关闭音频引擎")
+        }
+    }
+
+    /// 生产路径由协调器先停止所有会话，不从引擎的诊断索引再次停止。
+    func shutdownSinks() throws {
+        let failures = stopAllSinks()
+        if !failures.isEmpty { throw AudioResourceFailures(failures, operation: "关闭音频输出") }
+    }
+
+    private func stopAllSinks() -> [Error] {
+        idleReclaimTask?.cancel()
+        idleReclaimTask = nil
+        var failures: [Error] = []
         for (uid, sink) in Array(sinks) {
             do {
                 try sink.stop()
@@ -323,11 +432,7 @@ public final class AuxmoAudioEngine {
                 failures.append(error)
             }
         }
-        idleReclaimTask?.cancel()
-        idleReclaimTask = nil
-        if !failures.isEmpty {
-            throw AudioResourceFailures(failures, operation: "关闭音频引擎")
-        }
+        return failures
     }
 }
 
@@ -336,6 +441,7 @@ public final class AuxmoAudioEngine {
 public final class EngineApplicationSession: ApplicationAudioSession {
     private unowned let engine: AuxmoAudioEngine
     private let sessionToken = UUID().uuidString
+    var sourceKey: String { sessionToken }
     public private(set) var group: AudioProcessGroup
     public private(set) var output: AudioOutput
     public let mode: ApplicationAudioMode
@@ -364,6 +470,13 @@ public final class EngineApplicationSession: ApplicationAudioSession {
 
     /// Source 使用与物理输出无关的进程混音 Tap，设备切换只需交叉切换 Sink 边。
     public let supportsContinuousOutputSwitch = true
+
+    public func needsOutputRebind(for route: ApplicationPlaybackRoute) -> Bool {
+        guard mode == .mixing else { return false }
+        return route.playbackDeviceUIDs.contains { uid in
+            engine.needsSinkRebind(uid: uid, sourceKey: sessionToken)
+        }
+    }
 
     public var resourceSnapshot: AudioSessionResourceSnapshot {
         source.snapshot
@@ -445,10 +558,13 @@ public final class EngineApplicationSession: ApplicationAudioSession {
     public func start() throws {
         let interval = AudioSwitchTrace.begin("StartEngineSession")
         defer { AudioSwitchTrace.end("StartEngineSession", interval) }
-        guard !group.objectIDs.isEmpty else { throw AudioFailure("应用尚未创建音频流") }
+        guard !group.objectIDs.isEmpty else {
+            if isReleased { engine.unregisterSession(self) }
+            throw AudioFailure("应用尚未创建音频流")
+        }
         guard isReleased else { throw AudioFailure("该应用已接管，不能重复启动") }
-        try validateOutputRoute(output, playbackRoute: playbackRoute)
         do {
+            try validateOutputRoute(output, playbackRoute: playbackRoute)
             try validateRoutes(playbackRoute)
             let description = try AudioAppSource.makeTapDescription(
                 group: group,
@@ -511,6 +627,92 @@ public final class EngineApplicationSession: ApplicationAudioSession {
         catch { failures.append(HAL.operationFailure(error, operation: "暂停应用捕获")) }
         if !failures.isEmpty { throw AudioResourceFailures(failures: failures) }
     }
+
+    /// 默认输出切换导致采样率或通道布局变化时，保留 Tap 仅重建捕获聚合，不提前接通任何新输出边。
+    func rebuildCaptureForPreparation() throws {
+        guard mode == .mixing, let currentDescription = source.description else {
+            throw AudioFailure("应用音频会话尚未启动，无法重建捕获")
+        }
+        try source.stopCapture()
+        let nextDescription = try AudioAppSource.makeTapDescription(
+            group: group,
+            tapDeviceUID: "",
+            mode: mode,
+            suspended: false,
+            excludedPID: engine.excludedPID
+        )
+        nextDescription.uuid = currentDescription.uuid
+        nextDescription.muteBehavior = currentDescription.muteBehavior
+        try source.updateTap(nextDescription)
+        try source.startCapture(mode: mode, gain: muted ? 0 : gain, effect: effectSettings)
+    }
+
+    func prepareOutput(_ target: PlannedSourceNode, authorization: SinkSwitchAuthorization) throws -> [AuxmoAudioEngine.PreparedEdge] {
+        guard mode == .mixing, let description = source.description, group.objectIDs == target.group.objectIDs else {
+            throw AudioFailure("应用捕获身份已变化，无法准备输出")
+        }
+        try validateOutputRoute(target.nominalOutput, playbackRoute: target.playbackRoute)
+        if !source.isCapturing {
+            // 立即暂停路径仍保留 Tap；重新启动捕获，但不把环形缓冲接到任何可发声的新边。
+            guard isSuspendedForOutputChange else { throw AudioFailure("旧捕获仍在清理中") }
+            try source.updateTap(description)
+            try source.startCapture(mode: mode, gain: muted ? 0 : gain, effect: effectSettings)
+        }
+        do {
+            try checkCaptureFormatForPreparation()
+        } catch let pending as ApplicationRoutePending where pending.reason == .formatChange {
+            try rebuildCaptureForPreparation()
+            try checkCaptureFormatForPreparation()
+        }
+        return try engine.prepareEdges(sourceKey: sessionToken, ring: source.ringBuffer, connected: connectedSinkUIDs,
+                                       target: target, authorization: authorization,
+                                       requiresFrames: target.isPlaying)
+    }
+
+    func canKeepPlayback(on previous: AudioOutput) -> Bool {
+        mode == .mixing && isActive && output.id == previous.id && output.uid == previous.uid
+            && connectedSinkUIDs == [previous.uid] && !needsOutputRebind(for: .single(previous))
+    }
+
+    func canKeepPlayback(within allowedUIDs: Set<String>, aliveOutputs: [String: AudioOutput]) -> Bool {
+        guard mode == .mixing, isActive, !connectedSinkUIDs.isEmpty,
+              connectedSinkUIDs.isSubset(of: allowedUIDs) else { return false }
+        for uid in connectedSinkUIDs {
+            guard let alive = aliveOutputs[uid],
+                  let sink = engine.sink(for: uid),
+                  sink.isRunning,
+                  sink.output.id == alive.id,
+                  sink.hasActiveSource(id: sessionToken) else { return false }
+        }
+        return true
+    }
+
+    func checkPreparedOutput(_ target: PlannedSourceNode, edges: [AuxmoAudioEngine.PreparedEdge]) throws -> Bool {
+        try checkCaptureFormatForPreparation()
+        try validateRoutes(target.playbackRoute)
+        for edge in edges { try edge.sink.checkHealth() }
+        return edges.allSatisfy { $0.sink.preparedIsReady($0.slot, ring: source.ringBuffer) }
+    }
+
+    private func checkCaptureFormatForPreparation() throws {
+        guard source.isCapturing, let captureID = source.captureDeviceID, let format = source.activeFormat,
+              source.renderState?.fault.load(ordering: .acquiring) != true else {
+            throw AudioFailure("应用捕获尚未就绪")
+        }
+        try ProcessAudioSession.requireMatchingPCM(captured: format, current: sourceHardware.captureFormat(captureID))
+    }
+
+    func commitOutput(_ target: PlannedSourceNode, edges: [AuxmoAudioEngine.PreparedEdge], fadePrevious: Bool) {
+        let next = Set(target.playbackRoute.playbackDeviceUIDs)
+        engine.commitEdges(edges, sourceKey: sessionToken, old: connectedSinkUIDs, new: next, fadePrevious: fadePrevious)
+        connectedSinkUIDs = next
+        output = target.nominalOutput
+        playbackRoute = target.playbackRoute
+        activityWatchdog = AudioActivityWatchdog()
+    }
+
+    /// 安全暂停不是普通淡出：先切断共享总线中这个应用的所有边，再停捕获。
+    func cutPlaybackImmediately() { engine.cutAllEdges(sourceKey: sessionToken) }
 
     public func switchOutput(to output: AudioOutput, playbackRoute: ApplicationPlaybackRoute) throws {
         let interval = AudioSwitchTrace.begin("SwitchEngineOutput")

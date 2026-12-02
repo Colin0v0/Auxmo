@@ -13,6 +13,8 @@ public protocol ApplicationAudioSession: AnyObject {
     var isSuspendedForOutputChange: Bool { get }
     /// 引擎化会话的捕获源与物理输出解耦，可以在设备切换期间保持捕获回调运行。
     var supportsContinuousOutputSwitch: Bool { get }
+    /// 检查会话底层物理输出是否缺失、停流或句柄变更，需要通过 switchOutput 重新绑定。
+    func needsOutputRebind(for route: ApplicationPlaybackRoute) -> Bool
     func setGain(_ value: Float) throws
     func setMuted(_ value: Bool)
     /// 只读计量会话没有重放增益可调；全局安全静音直接切换它的 tap 来源静音行为。
@@ -31,6 +33,10 @@ public protocol ApplicationAudioSession: AnyObject {
     func checkHealth(expectingAudio: Bool) throws
     func stop() throws
     func consumePeak() -> Float?
+}
+
+public extension ApplicationAudioSession {
+    func needsOutputRebind(for route: ApplicationPlaybackRoute) -> Bool { false }
 }
 
 /// 路由尚未传播，或同一蓝牙设备正在改变原生 PCM 格式，都不是权限失败。

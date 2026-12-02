@@ -201,4 +201,67 @@ struct UpdateInstallationTests {
             #expect(count == quarantine.count && actual == quarantine)
         }
     }
+
+    @Test func unconfirmedLaunchRollsBackToOldVersionInsteadOfDeletingBackup() throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        var launched = 0
+        let error = try #require(throws: UpdateInstallationError.self) {
+            try UpdateInstallation().perform(app: fixture.app, stage: fixture.stage, launch: { _ in
+                launched += 1
+            }, confirmReady: { _ in
+                throw UpdateInstallationError.launchNotConfirmed("0.5.5")
+            })
+        }
+        #expect(launched == 1)
+        guard case .installationFailedRestored(let reason) = error else {
+            Issue.record("新版未就绪确认时必须回滚旧版本")
+            return
+        }
+        #expect(reason.contains("0.5.5"))
+        #expect(try fixture.marker(fixture.app) == "old")
+    }
+
+    @Test func waitForReadyMarkerAcceptsMatchingVersionAndFailsOnTimeout() throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let marker = fixture.stage.appendingPathComponent(UpdateInstallation.readyMarkerFilename)
+
+        var tick = 0
+        var clock = Date(timeIntervalSince1970: 1_000)
+        try UpdateInstallation.waitForReadyMarker(
+            at: marker,
+            expectedVersion: "0.5.5",
+            timeoutSeconds: 2,
+            versionsMatch: { $0 == $1 },
+            now: { clock },
+            sleep: { _ in
+                tick += 1
+                clock = clock.addingTimeInterval(0.1)
+                if tick == 2 {
+                    try? Data("0.5.4\n".utf8).write(to: marker)
+                } else if tick == 4 {
+                    try? Data("0.5.5\n".utf8).write(to: marker)
+                }
+            }
+        )
+        #expect(tick == 4)
+
+        try FileManager.default.removeItem(at: marker)
+        var timeoutClock = Date(timeIntervalSince1970: 2_000)
+        let error = try #require(throws: UpdateInstallationError.self) {
+            try UpdateInstallation.waitForReadyMarker(
+                at: marker,
+                expectedVersion: "0.5.5",
+                timeoutSeconds: 0.5,
+                versionsMatch: { $0 == $1 },
+                now: { timeoutClock },
+                sleep: { _ in timeoutClock = timeoutClock.addingTimeInterval(0.2) }
+            )
+        }
+        guard case .launchNotConfirmed("0.5.5") = error else {
+            Issue.record("超时应抛出 launchNotConfirmed")
+            return
+        }
+    }
 }

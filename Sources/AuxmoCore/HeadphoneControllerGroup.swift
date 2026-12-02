@@ -15,6 +15,8 @@ public final class HeadphoneControllerGroup: ObservableObject {
     /// 按 UID 复用实例，使短暂路由过渡不丢失每副耳机的“停止控制”意图。
     private var controllers: [String: HeadphoneController] = [:]
     private var subscriptions: [String: AnyCancellable] = [:]
+    /// 复用单个未启动的探测实例，避免每次刷新都为不支持的蓝牙设备反复构造整套厂商控制器。
+    private var probeController: HeadphoneController?
     private var suspended = false
     private var shuttingDown = false
 
@@ -28,10 +30,14 @@ public final class HeadphoneControllerGroup: ObservableObject {
         if let existing = controllers[output.uid] {
             return existing.supports(output)
         }
-        // 未支持设备不缓存控制器与 Combine 订阅，避免蓝牙音箱/未知外设长期占用内存与广播开销。
-        let probe = makeController()
+        let probe = probeController ?? {
+            let created = makeController()
+            probeController = created
+            return created
+        }()
         let supported = probe.supports(output)
         if supported {
+            probeController = nil
             if suspended { probe.suspend() }
             controllers[output.uid] = probe
             subscriptions[output.uid] = probe.objectWillChange.receive(on: RunLoop.main).sink { [weak self] _ in
@@ -97,6 +103,8 @@ public final class HeadphoneControllerGroup: ObservableObject {
     }
     public func shutdown() {
         shuttingDown = true
+        probeController?.shutdown()
+        probeController = nil
         for driver in controllers.values { driver.shutdown() }
     }
 }

@@ -23,9 +23,7 @@ extension AppModel {
     func setApplicationAudioEffectBypassed(_ bypassed: Bool, for applicationID: String) {
         guard let key = applicationRouteStorageKey(for: applicationID), !bypassed || effects.settings.available else { return }
         effects.setBypassed(bypassed, for: key)
-        if let session = sessions[applicationID], session.mode == .mixing {
-            session.setEffect(effectiveApplicationAudioEffect(for: applicationID))
-        }
+        sessionCoordinator.applyEffect(effectiveApplicationAudioEffect(for: applicationID), for: applicationID)
     }
 
     func previewApplicationAudioEffect(_ settings: AppAudioEffectSettings, for applicationID: String) {
@@ -46,8 +44,8 @@ extension AppModel {
     }
 
     private func updateApplicationEffectSession(_ id: String, preview: AppAudioEffectSettings? = nil) {
-        if let session = sessions[id], session.mode == .mixing {
-            session.setEffect(preview ?? effectiveApplicationAudioEffect(for: id))
+        if sessions[id]?.mode == .mixing {
+            sessionCoordinator.applyEffect(preview ?? effectiveApplicationAudioEffect(for: id), for: id)
         } else if let app = applications.first(where: { $0.id == id }) { reconcile(app) }
     }
 

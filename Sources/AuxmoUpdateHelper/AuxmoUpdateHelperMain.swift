@@ -53,10 +53,22 @@ enum AuxmoUpdateHelperMain {
 
         let appURL = URL(fileURLWithPath: options.appPath)
         let stage = URL(fileURLWithPath: options.stagePath, isDirectory: true)
-        try UpdateInstallation().perform(app: appURL, stage: stage) { app in
-            let openResult = try run("/usr/bin/open", ["-n", "-g", app.path])
+        let readyMarker = stage.appendingPathComponent(UpdateInstallation.readyMarkerFilename)
+        try? FileManager.default.removeItem(at: readyMarker)
+        try UpdateInstallation().perform(app: appURL, stage: stage, launch: { app in
+            let openResult = try run("/usr/bin/open", [
+                "-n", "-g", app.path,
+                "--args", "--update-ready-file", readyMarker.path
+            ])
             appendLog("新版本启动命令已执行：\(openResult)\n")
-        }
+        }, confirmReady: { _ in
+            try UpdateInstallation.waitForReadyMarker(
+                at: readyMarker,
+                expectedVersion: options.version,
+                versionsMatch: Self.versionsMatch
+            )
+            appendLog("新版本已确认启动就绪（\(options.version)）\n")
+        })
     }
 
     private static func validatePayload(options: Options) throws {

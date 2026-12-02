@@ -41,7 +41,24 @@ final class AuxmoDelegate: NSObject, NSApplicationDelegate {
             || reason == OSType(kAEReallyLogOut)
     }
 
+    /// 收到更新 helper 传入的就绪标记路径时，在进入 `applicationDidFinishLaunching` 后原子写入当前版本号，通知 helper 可以安全删除旧备份。
+    static func signalUpdateReadyIfRequested(arguments: [String] = CommandLine.arguments,
+                                             version: String = AuxmoVersion.current) {
+        guard let flagIndex = arguments.firstIndex(of: "--update-ready-file"),
+              arguments.indices.contains(flagIndex + 1) else { return }
+        let rawPath = arguments[flagIndex + 1]
+        guard !rawPath.isEmpty else { return }
+        let markerURL = URL(fileURLWithPath: rawPath).standardizedFileURL
+        guard markerURL.lastPathComponent == "ready.marker" else { return }
+        let parent = markerURL.deletingLastPathComponent()
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return }
+        try? Data("\(version)\n".utf8).write(to: markerURL, options: .atomic)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.signalUpdateReadyIfRequested()
         powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willPowerOffNotification,
             object: nil,
