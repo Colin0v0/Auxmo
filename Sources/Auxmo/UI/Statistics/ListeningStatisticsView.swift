@@ -1,21 +1,21 @@
 import SwiftUI
 import Charts
+import Observation
+
+// 显式引用属性包装器，避免 CLT 将 @State 解析为需要额外插件的同名宏。
+typealias StatisticsViewState<Value> = SwiftUI.State<Value>
 
 /// 统计页沿用控制页的浅灰底和紧凑字体，用间距区分信息层级。
 struct ListeningStatisticsView: View {
     @ObservedObject var statistics: ListeningStatisticsStore
-    @StateObject private var presentation: ListeningStatisticsPresentation
+    @StatisticsViewState private var presentation: ListeningStatisticsPresentation
     @Environment(\.appLanguage) private var language
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var english: Bool { language == .english }
     private func text(_ chinese: String, _ english: String) -> String { self.english ? english : chinese }
-    private var displayLocale: Locale { Locale(identifier: english ? "en_US" : "zh_CN") }
     private let calendar: Calendar
     private let now: Date
     private let showsScrollView: Bool
     private var period: ListeningStatisticsPeriod { presentation.period }
-    private var compact: Bool { presentation.compact }
-    private var scope: ListeningStatisticsScope? { presentation.detail?.scope }
 
     init(statistics: ListeningStatisticsStore, now: Date = Date(), calendar: Calendar = .current,
          showsScrollView: Bool = false) {
@@ -23,7 +23,7 @@ struct ListeningStatisticsView: View {
         self.now = now
         self.calendar = calendar
         self.showsScrollView = showsScrollView
-        _presentation = StateObject(wrappedValue: ListeningStatisticsPresentation())
+        _presentation = State(initialValue: ListeningStatisticsPresentation())
     }
 
     /// 完整窗口共享导航状态，使面包屑和页面始终指向同一详情。
@@ -33,31 +33,7 @@ struct ListeningStatisticsView: View {
         self.now = now
         self.calendar = calendar
         self.showsScrollView = showsScrollView
-        _presentation = StateObject(wrappedValue: presentation)
-    }
-
-    private var days: [Date] {
-        period.days(endingAt: now, calendar: calendar, firstRecord: statistics.firstRecordedDate(scope: scope),
-                    customRange: presentation.customRange)
-    }
-    private var chartRange: ListeningDateRange {
-        ListeningDateRange(start: days[0], end: days[days.count - 1], now: now, calendar: calendar)
-    }
-    private var displayStart: Date { days[0] }
-    private var displayEnd: Date { days[days.count - 1] }
-    private var since: Date { chartRange.start }
-    private var until: Date { chartRange.until }
-    private var selectedDayCount: Int { days.count }
-    /// 本周/本月/今年图表保留完整自然刻度，但日均、活跃占比和环比只按截至今天已到来的实际天数计算。
-    private var elapsedDayCount: Int { chartRange.days(calendar: calendar).count }
-    private var total: Double { statistics.totalSeconds(since: since, until: until, scope: scope) }
-    private var activeDays: Int { statistics.dailyTotals(since: since, until: until, calendar: calendar, scope: scope).count }
-    private var devices: [ListeningDeviceSummary] { statistics.deviceSummaries(since: since, until: until, scope: scope) }
-    private var applications: [ListeningApplicationSummary] { statistics.applicationSummaries(since: since, until: until, scope: scope) }
-    private var dailyPoints: [ListeningDayPoint] {
-        // 柱状图和其他汇总使用相同的自然日期边界。
-        let totals = statistics.dailyTotals(since: chartRange.start, until: chartRange.until, calendar: calendar, scope: scope)
-        return days.map { ListeningDayPoint(date: $0, seconds: totals[$0, default: 0]) }
+        _presentation = State(initialValue: presentation)
     }
 
     var body: some View {
@@ -86,19 +62,66 @@ struct ListeningStatisticsView: View {
     }
 
     private var pageBody: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let days = period.days(endingAt: now, calendar: calendar, customRange: presentation.customRange)
+        let range = ListeningDateRange(start: days[0], end: days[days.count - 1], now: now, calendar: calendar)
+        let elapsedDays = range.dayCount(calendar: calendar)
+        let previousStart = calendar.date(byAdding: .day, value: -elapsedDays, to: range.start)!
+        let summary = statistics.summary(since: range.start, until: range.until, previousStart: previousStart,
+                                         calendar: calendar, scope: presentation.detail?.scope)
+        return VStack(alignment: .leading, spacing: 0) {
             if let detail = presentation.detail {
                 detailHeader(detail).padding(.bottom, 20)
             }
-            // 日期与统计内容一起滚动，不固定在窗口顶部。
-            periodPicker
-            statisticsContent
+            // 日期与统计内容一起滚动；弹窗状态不属于统计内容或窗口导航。
+            ListeningStatisticsPeriodPicker(period: period, range: range, displayStart: days[0],
+                                            displayEnd: days[days.count - 1], now: now, calendar: calendar,
+                                            compact: presentation.compact, onSelect: presentation.selectPeriod,
+                                            onApply: { presentation.applyCustomRange($0, now: now, calendar: calendar) })
+            ListeningStatisticsContent(presentation: presentation, calendar: calendar, days: days,
+                                       range: range, elapsedDayCount: elapsedDays, summary: summary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onGeometryChange(for: Bool.self) { $0.size.width < 560 } action: { presentation.compact = $0 }
     }
 
-    private var statisticsContent: some View {
+    private func detailHeader(_ detail: ListeningStatisticsDetail) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Button {
+                presentation.returnToOverview()
+            } label: {
+                Label(text("返回统计", "Back to Statistics"), systemImage: "chevron.left")
+                    .font(PanelStyle.bodyFont)
+                    .foregroundStyle(presentation.hoveredBack ? PanelStyle.ink : PanelStyle.secondary)
+            }
+            .buttonStyle(.plain)
+            .onHover { presentation.hoveredBack = $0 }
+            HStack(spacing: 10) {
+                ListeningRankingIconView(icon: detail.icon).frame(width: 24, height: 24)
+                Text(detail.title).font(.system(size: 17, weight: .semibold)).lineLimit(1)
+            }
+        }
+    }
+}
+
+/// 只消费已汇总的数据；悬停、展开等轻量交互不会再次扫描历史记录。
+private struct ListeningStatisticsContent: View {
+    @Bindable var presentation: ListeningStatisticsPresentation
+    @Environment(\.appLanguage) private var language
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let calendar: Calendar
+    let days: [Date]
+    let range: ListeningDateRange
+    let elapsedDayCount: Int
+    let summary: ListeningStatisticsSummary
+
+    private var english: Bool { language == .english }
+    private var displayLocale: Locale { Locale(identifier: english ? "en_US" : "zh_CN") }
+    private var compact: Bool { presentation.compact }
+    private var total: Double { summary.totalSeconds }
+    private var activeDays: Int { summary.dailyTotals.count }
+    private func text(_ chinese: String, _ english: String) -> String { self.english ? english : chinese }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             overview
                 .padding(.top, 22)
@@ -131,152 +154,8 @@ struct ListeningStatisticsView: View {
         }
     }
 
-    private func detailHeader(_ detail: ListeningStatisticsDetail) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Button {
-                presentation.returnToOverview()
-            } label: {
-                Label(text("返回统计", "Back to Statistics"), systemImage: "chevron.left")
-                    .font(PanelStyle.bodyFont)
-                    .foregroundStyle(presentation.hoveredBack ? PanelStyle.ink : PanelStyle.secondary)
-            }
-            .buttonStyle(.plain)
-            .onHover { presentation.hoveredBack = $0 }
-            HStack(spacing: 10) {
-                rankingIcon(detail.icon).frame(width: 24, height: 24)
-                Text(detail.title).font(.system(size: 17, weight: .semibold)).lineLimit(1)
-            }
-        }
-    }
-
     private var sectionDivider: some View {
         Rectangle().fill(PanelStyle.line.opacity(0.75)).frame(height: 0.5)
-    }
-
-    private var periodPicker: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // 日期控件分两层；窄窗口也不会把日期标签和按钮挤在同一行。
-            Text("\(rangeDateLabel(displayStart)) – \(rangeDateLabel(displayEnd))")
-                .font(PanelStyle.bodyFont).foregroundStyle(PanelStyle.secondary)
-            HStack(spacing: 4) {
-                ForEach(ListeningStatisticsPeriod.allCases) { item in
-                    Button {
-                        if item == .custom {
-                            // 打开选择器时保留当前选中项；只有点击“应用”才切换到自定义。
-                            presentation.customStart = chartRange.start
-                            presentation.customEnd = chartRange.end
-                            presentation.customVisibleMonth = chartRange.start
-                            presentation.customSelectingEnd = false
-                            presentation.showsDatePicker = true
-                        } else {
-                            presentation.selectPeriod(item)
-                        }
-                    } label: {
-                        Text(english ? item.englishTitle : item.title)
-                            .font(PanelStyle.bodyFont)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 27)
-                            .contentShape(RoundedRectangle(cornerRadius: 9))
-                    }
-                    .buttonStyle(PanelTabButtonStyle(selected: period == item))
-                    .background {
-                        if period == item {
-                            RoundedRectangle(cornerRadius: 9)
-                                .fill(PanelStyle.tabSelection)
-                                .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(PanelStyle.line, lineWidth: 1) }
-                                .shadow(color: PanelStyle.ink.opacity(0.06), radius: 1, y: 1)
-                        }
-                    }
-                    .accessibilityAddTraits(period == item ? .isSelected : [])
-                    .popover(isPresented: Binding(
-                        get: { item == .custom && presentation.showsDatePicker },
-                        set: { if item == .custom { presentation.showsDatePicker = $0 } }
-                    )) { customDatePicker }
-                }
-            }
-            .frame(maxWidth: .infinity)
-        }
-    }
-
-    private var customDatePicker: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 0) {
-                VStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        Button {
-                            presentation.shiftCustomMonth(by: -1, calendar: calendar)
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .frame(width: 24, height: 24)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(CalendarHoverButtonStyle())
-                        .help(text("上个月", "Previous month"))
-                        Text(customMonthTitle(presentation.customVisibleMonth))
-                            .font(PanelStyle.titleFont)
-                            .frame(maxWidth: .infinity)
-                        Text(customMonthTitle(calendar.date(byAdding: .month, value: 1,
-                                                            to: presentation.customVisibleMonth)!))
-                            .font(PanelStyle.titleFont)
-                            .frame(maxWidth: .infinity)
-                        Button {
-                            presentation.shiftCustomMonth(by: 1, calendar: calendar)
-                        } label: {
-                            Image(systemName: "chevron.right")
-                                .frame(width: 24, height: 24)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(CalendarHoverButtonStyle())
-                        .help(text("下个月", "Next month"))
-                    }
-                    HStack(alignment: .top, spacing: 20) {
-                        CustomStatisticsCalendarMonth(
-                            month: presentation.customVisibleMonth,
-                            calendar: calendar,
-                            minimum: calendar.date(from: DateComponents(year: 2026, month: 1, day: 1))!,
-                            maximum: calendar.startOfDay(for: now),
-                            start: presentation.customStart,
-                            end: presentation.customEnd,
-                            onSelect: { presentation.selectCustomDate($0, calendar: calendar) })
-                        CustomStatisticsCalendarMonth(
-                            month: calendar.date(byAdding: .month, value: 1,
-                                                 to: presentation.customVisibleMonth)!,
-                            calendar: calendar,
-                            minimum: calendar.date(from: DateComponents(year: 2026, month: 1, day: 1))!,
-                            maximum: calendar.startOfDay(for: now),
-                            start: presentation.customStart,
-                            end: presentation.customEnd,
-                            onSelect: { presentation.selectCustomDate($0, calendar: calendar) })
-                    }
-                    .padding(.horizontal, 12)
-                }
-                .padding(14)
-            }
-            Divider().overlay(PanelStyle.line)
-            HStack {
-                Button(text("取消", "Cancel")) { presentation.showsDatePicker = false }
-                    .buttonStyle(PanelButtonStyle())
-                Spacer()
-                Button(text("应用", "Apply")) {
-                    presentation.applyCustomRange(now: now, calendar: calendar)
-                }
-                .buttonStyle(PanelButtonStyle(prominent: true))
-                .disabled(presentation.customStart > presentation.customEnd)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-        }
-        .font(PanelStyle.bodyFont)
-        // 固定整个弹窗的尺寸，避免悬停导致系统重新测量弹窗并调整锚点位置。
-        .frame(width: 540, height: 320, alignment: .top)
-        .background(PanelStyle.canvas)
-        .environment(\.locale, displayLocale)
-    }
-
-    private func customMonthTitle(_ date: Date) -> String {
-        date.formatted(Date.FormatStyle().year().month(.wide).locale(displayLocale))
     }
 
     private var overview: some View {
@@ -304,8 +183,7 @@ struct ListeningStatisticsView: View {
 
     /// 用等长的已发生自然日比较，避免把本周/今年尚未到来的未来日期计入上一周期。
     private var comparisonText: String {
-        let previousStart = calendar.date(byAdding: .day, value: -elapsedDayCount, to: since)!
-        let previous = statistics.totalSeconds(since: previousStart, until: since, scope: scope)
+        let previous = summary.previousSeconds
         guard previous > 0 else { return text("上一周期暂无记录", "No previous-period data") }
         let difference = total - previous
         if abs(difference) < 60 { return text("与上一周期基本持平", "Similar to previous period") }
@@ -329,7 +207,7 @@ struct ListeningStatisticsView: View {
 
     @ViewBuilder
     private var dailyChart: some View {
-        if selectedDayCount == 1 {
+        if days.count == 1 {
             hourlyChart
         } else {
             dailyChartContent
@@ -337,10 +215,11 @@ struct ListeningStatisticsView: View {
     }
 
     private var dailyChartContent: some View {
-        let points = dailyPoints
+        let points = days.map { ListeningDayPoint(date: $0, seconds: summary.dailyTotals[$0, default: 0]) }
         let maximum = chartMaximum(points)
-        let hovered = presentation.hoveredChartDate.flatMap { date in
-            points.first { calendar.isDate($0.date, inSameDayAs: date) }
+        let hovered: ListeningDayPoint? = presentation.hoveredChartDate.flatMap { date in
+            guard date >= days[0], date <= days[days.count - 1] else { return nil }
+            return ListeningDayPoint(date: date, seconds: summary.dailyTotals[date, default: 0])
         }
         let end = calendar.date(byAdding: .day, value: 1, to: days[days.count - 1])!
         return VStack(alignment: .leading, spacing: 14) {
@@ -370,7 +249,7 @@ struct ListeningStatisticsView: View {
                     .accessibilityValue(durationText(point.seconds))
                 }
                 if let hovered {
-                    RuleMark(x: .value(text("悬停日期", "Hovered Date"), period.dayCenter(hovered.date, calendar: calendar)))
+                    RuleMark(x: .value(text("悬停日期", "Hovered Date"), ListeningStatisticsPeriod.dayCenter(hovered.date, calendar: calendar)))
                         .foregroundStyle(PanelStyle.secondary.opacity(0.35))
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
                         .accessibilityHidden(true)
@@ -383,26 +262,26 @@ struct ListeningStatisticsView: View {
                         .onContinuousHover { phase in
                             switch phase {
                             case .active(let location):
-                                guard let plot = proxy.plotFrame else { presentation.hoveredChartDate = nil; return }
+                                guard let plot = proxy.plotFrame else { presentation.updateHoveredChartDate(nil); return }
                                 let frame = geometry[plot]
                                 guard frame.contains(location),
                                       let date: Date = proxy.value(atX: location.x - frame.minX) else {
-                                    presentation.hoveredChartDate = nil; return
+                                    presentation.updateHoveredChartDate(nil); return
                                 }
                                 let day = calendar.startOfDay(for: date)
-                                presentation.hoveredChartDate = days.contains(day) ? day : nil
+                                presentation.updateHoveredChartDate(day >= days[0] && day < end ? day : nil)
                             case .ended:
-                                presentation.hoveredChartDate = nil
+                                presentation.updateHoveredChartDate(nil)
                             }
                         }
                 }
             }
-            .chartXScale(domain: chartRange.start...end)
+            .chartXScale(domain: range.start...end)
             // 时长不能为负；零刻度贴紧绘图区底边，避免默认留白看起来像负数范围。
             .chartYScale(domain: 0...maximum, range: .plotDimension(startPadding: 0, endPadding: 0))
             .chartXAxis {
                 // 刻度落在对应日期的中心，与柱形和选中虚线使用同一坐标。
-                AxisMarks(values: period.axisDates(for: days, calendar: calendar)) { value in
+                AxisMarks(values: ListeningStatisticsPeriod.axisDates(for: days, calendar: calendar)) { value in
                     AxisValueLabel(centered: false, anchor: .top, collisionResolution: .disabled, offsetsMarks: false) {
                         if let date = value.as(Date.self) {
                             Text(date.formatted(Date.FormatStyle().month(.defaultDigits).day().locale(displayLocale)))
@@ -506,11 +385,8 @@ struct ListeningStatisticsView: View {
     }
 
     private var hourlyPoints: [(hour: Int, minutes: Double)] {
-        guard let day = days.first else { return [] }
-        let weekday = (calendar.component(.weekday, from: day) + 5) % 7
-        let values = statistics.heatmap(since: chartRange.start, until: chartRange.until,
-                                        calendar: calendar, scope: scope)
-        return (0..<24).map { (hour: $0, minutes: values[weekday][$0]) }
+        let weekday = (calendar.component(.weekday, from: days[0]) + 5) % 7
+        return (0..<24).map { (hour: $0, minutes: summary.heatmap[weekday][$0]) }
     }
 
     private func hourlyChartMaximum(_ points: [(hour: Int, minutes: Double)]) -> Double {
@@ -530,21 +406,23 @@ struct ListeningStatisticsView: View {
 
     private var deviceRanking: some View {
         ranking(title: text("输出设备", "Output Devices"), emptyText: text("暂无设备记录", "No device records"),
-                rows: devices.map { ListeningRankingItem(id: $0.id, title: $0.name,
+                rows: summary.devices.map { ListeningRankingItem(id: $0.id, title: $0.name,
                                                          seconds: $0.seconds, icon: .device(deviceSymbol($0.kind))) },
                 expanded: $presentation.allDevices)
     }
 
     private var applicationRanking: some View {
         ranking(title: text("应用", "Apps"), emptyText: text("暂无应用记录", "No app records"),
-                rows: applications.map { ListeningRankingItem(id: $0.id, title: $0.name,
+                rows: summary.applications.map { ListeningRankingItem(id: $0.id, title: $0.name,
                                                               seconds: $0.seconds, icon: .application($0.id)) },
                 expanded: $presentation.allApplications)
     }
 
     private func ranking(title: String, emptyText: String, rows: [ListeningRankingItem],
                          expanded: Binding<Bool>) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        // 排行总时长只求一次，展开后也不需要每行重复遍历。
+        let denominator = rows.reduce(0) { $0 + $1.seconds }
+        return VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(title).font(.system(size: 13, weight: .semibold))
                 Spacer()
@@ -557,7 +435,7 @@ struct ListeningStatisticsView: View {
                     .padding(.vertical, 12)
             }
             ForEach(rows.prefix(expanded.wrappedValue ? rows.count : 5)) { row in
-                rankingRow(row)
+                rankingRow(row, denominator: denominator)
             }
             if rows.count > 5 {
                 Button(expanded.wrappedValue ? text("收起", "Show Less") : text("查看全部 \(rows.count) 项", "Show All \(rows.count)")) {
@@ -572,8 +450,7 @@ struct ListeningStatisticsView: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
-    private func rankingRow(_ row: ListeningRankingItem) -> some View {
-        let denominator = row.icon.isDevice ? devices.reduce(0) { $0 + $1.seconds } : applications.reduce(0) { $0 + $1.seconds }
+    private func rankingRow(_ row: ListeningRankingItem, denominator: Double) -> some View {
         let share = denominator > 0 ? row.seconds / denominator : 0
         let selectedScope: ListeningStatisticsScope = row.icon.isDevice ? .device(row.id) : .application(row.id)
         let hovered = presentation.hoveredRanking == selectedScope
@@ -582,7 +459,7 @@ struct ListeningStatisticsView: View {
             presentation.hoveredRanking = nil
         } label: {
         HStack(alignment: .top, spacing: 10) {
-            rankingIcon(row.icon, highlighted: hovered)
+            ListeningRankingIconView(icon: row.icon, highlighted: hovered)
                 .frame(width: 18, height: 18)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 8) {
@@ -628,25 +505,8 @@ struct ListeningStatisticsView: View {
         .accessibilityLabel(text("\(row.title)，\(durationText(row.seconds))，占排行总时长 \(Int((share * 100).rounded()))%", "\(row.title), \(durationText(row.seconds)), \(Int((share * 100).rounded()))% of listed time"))
     }
 
-    @ViewBuilder
-    private func rankingIcon(_ icon: ListeningRankingIcon, highlighted: Bool = false) -> some View {
-        switch icon {
-        case .device(let symbol):
-            Image(systemName: symbol)
-                .font(.system(size: 14))
-                .foregroundStyle(highlighted ? PanelStyle.ink : PanelStyle.secondary)
-        case .application(let identity):
-            // 保留应用原始彩色图标；无对应应用包时只保留对齐位置。
-            if let image = ApplicationIconCache.icon(forApplicationIdentity: identity) {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFit()
-            }
-        }
-    }
-
     private var timeHeatmap: some View {
-        let values = statistics.heatmap(since: since, until: until, calendar: calendar, scope: scope)
+        let values = summary.heatmap
         let peak = values.flatMap { $0 }.max()!
         let weekdays = english ? ["M", "T", "W", "T", "F", "S", "S"] : ["一", "二", "三", "四", "五", "六", "日"]
         let weekdayNames = english ? ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] : ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -738,14 +598,17 @@ struct ListeningStatisticsView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .help(text("会话根据音频活跃采样及时间间隔估算，历史记录精度为 15 分钟。", "Sessions are estimated from audio activity; historical records use 15-minute intervals."))
 
-            let durations = statistics.sessionDurations(since: since, until: until, scope: scope)
+            let durations = summary.sessionDurations
             VStack(spacing: 12) {
                 sessionRow(text("使用次数", "Sessions"), value: english ? "\(durations.count)" : "\(durations.count) 次")
                 sessionRow(text("平均每次", "Average Session"), value: durationText(
                     durations.isEmpty ? 0 : durations.reduce(0, +) / Double(durations.count)))
                 sessionRow(text("最长一次", "Longest Session"), value: durationText(durations.max() ?? 0))
-                if let busiest = dailyPoints.filter({ $0.seconds > 0 && $0.date >= since && $0.date < until }).max(by: { $0.seconds < $1.seconds }) {
-                    sessionRow(text("听得最多的一天", "Most Active Day"), value: "\(dateLabel(busiest.date)) · \(durationText(busiest.seconds))")
+                if let busiest = summary.dailyTotals.max(by: {
+                    // 同时长时与原来的按日顺序一致，展示较早的一天。
+                    $0.value == $1.value ? $0.key > $1.key : $0.value < $1.value
+                }), busiest.value > 0 {
+                    sessionRow(text("听得最多的一天", "Most Active Day"), value: "\(dateLabel(busiest.key)) · \(durationText(busiest.value))")
                 }
                 if let hour = busiestHour {
                     sessionRow(text("最常用时段", "Most Active Hour"), value: "\(hour):00–\(hour + 1):00")
@@ -757,7 +620,7 @@ struct ListeningStatisticsView: View {
     }
 
     private var busiestHour: Int? {
-        let heat = statistics.heatmap(since: since, until: until, calendar: calendar, scope: scope)
+        let heat = summary.heatmap
         let totals = (0..<24).map { hour in heat.reduce(0) { $0 + $1[hour] } }
         guard let hour = totals.indices.max(by: { totals[$0] < totals[$1] }), totals[hour] > 0 else { return nil }
         return hour
@@ -813,13 +676,6 @@ struct ListeningStatisticsView: View {
         date.formatted(Date.FormatStyle().month().day().locale(displayLocale))
     }
 
-    /// 窄面板缩短日期格式，给时间范围控件保留完整的点击宽度。
-    private func rangeDateLabel(_ date: Date) -> String {
-        calendar.component(.year, from: displayStart) != calendar.component(.year, from: displayEnd)
-            ? date.formatted(Date.FormatStyle().year().month(.defaultDigits).day().locale(displayLocale))
-            : (compact ? date.formatted(Date.FormatStyle().month(.defaultDigits).day().locale(displayLocale)) : dateLabel(date))
-    }
-
     private func deviceSymbol(_ kind: ListeningDeviceKind) -> String {
         switch kind {
         case .headphones: return "headphones"
@@ -833,54 +689,34 @@ struct ListeningStatisticsView: View {
 
 /// 交互状态随视图实例保存；与音频采样、持久化记录保持独立。
 @MainActor
-final class ListeningStatisticsPresentation: ObservableObject {
-    @Published private(set) var period: ListeningStatisticsPeriod = .week
-    @Published var hoveredChartDate: Date?
-    @Published var customStart = Calendar.current.startOfDay(for: Date())
-    @Published var customEnd = Calendar.current.startOfDay(for: Date())
-    @Published var customVisibleMonth = Calendar.current.startOfDay(for: Date())
-    @Published var customSelectingEnd = false
-    @Published var showsDatePicker = false
+@Observable
+final class ListeningStatisticsPresentation {
+    private(set) var period: ListeningStatisticsPeriod = .week
+    var hoveredChartDate: Date?
     private var appliedCustomRange: ClosedRange<Date>?
 
-    @Published var compact = false
-    @Published var allDevices = false
-    @Published var allApplications = false
-    @Published var hoveredHeatmapCell: HeatmapCell?
-    @Published var hoveredBack = false
-    @Published var hoveredRanking: ListeningStatisticsScope?
-    @Published fileprivate var detail: ListeningStatisticsDetail?
+    var compact = false
+    var allDevices = false
+    var allApplications = false
+    var hoveredHeatmapCell: HeatmapCell?
+    var hoveredBack = false
+    var hoveredRanking: ListeningStatisticsScope?
+    fileprivate var detail: ListeningStatisticsDetail?
 
     var customRange: ClosedRange<Date>? { appliedCustomRange }
 
-    func applyCustomRange(now: Date, calendar: Calendar) {
-        let range = ListeningDateRange(start: customStart, end: max(customStart, customEnd), now: now, calendar: calendar)
+    func applyCustomRange(_ dates: ClosedRange<Date>, now: Date, calendar: Calendar) {
+        let range = ListeningDateRange(start: dates.lowerBound, end: dates.upperBound, now: now, calendar: calendar)
         appliedCustomRange = range.start...range.end
         // 再次应用自定义范围也必须清除旧的选中日。
         resetRangeSelection()
-        customSelectingEnd = false
         period = .custom
-        showsDatePicker = false
     }
 
-    func shiftCustomMonth(by offset: Int, calendar: Calendar) {
-        customVisibleMonth = calendar.date(byAdding: .month, value: offset, to: customVisibleMonth)!
-    }
-
-    func selectCustomDate(_ date: Date, calendar: Calendar) {
-        let day = calendar.startOfDay(for: date)
-        if !customSelectingEnd {
-            customStart = day
-            customEnd = day
-            customSelectingEnd = true
-        } else if day < customStart {
-            customEnd = customStart
-            customStart = day
-            customSelectingEnd = false
-        } else {
-            customEnd = day
-            customSelectingEnd = false
-        }
+    func updateHoveredChartDate(_ date: Date?) {
+        // 连续悬停事件可能还在同一根柱子内，不必重复发布同一个日期。
+        guard hoveredChartDate != date else { return }
+        hoveredChartDate = date
     }
 
     private func resetRangeSelection() {
@@ -927,6 +763,27 @@ private struct ListeningStatisticsDetail {
     let icon: ListeningRankingIcon
 }
 
+private struct ListeningRankingIconView: View {
+    let icon: ListeningRankingIcon
+    var highlighted = false
+
+    var body: some View {
+        switch icon {
+        case .device(let symbol):
+            Image(systemName: symbol)
+                .font(.system(size: 14))
+                .foregroundStyle(highlighted ? PanelStyle.ink : PanelStyle.secondary)
+        case .application(let identity):
+            // 保留应用原始彩色图标；无对应应用包时只保留对齐位置。
+            if let image = ApplicationIconCache.icon(forApplicationIdentity: identity) {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+            }
+        }
+    }
+}
+
 private enum ListeningRankingIcon {
     case device(String)
     case application(String)
@@ -940,100 +797,4 @@ private enum ListeningRankingIcon {
 struct HeatmapCell: Equatable {
     let day: Int
     let hour: Int
-}
-
-/// 双月日期面板：日期选择使用固定 6 行网格，避免切换月份时弹窗尺寸跳动。
-private struct CustomStatisticsCalendarMonth: View {
-    @Environment(\.appLanguage) private var language
-    let month: Date
-    let calendar: Calendar
-    let minimum: Date
-    let maximum: Date
-    let start: Date
-    let end: Date
-    let onSelect: (Date) -> Void
-
-    private var monthStart: Date { calendar.dateInterval(of: .month, for: month)!.start }
-    private var firstOffset: Int {
-        (calendar.component(.weekday, from: monthStart) + 5) % 7
-    }
-    private var cells: [Date] {
-        (0..<42).map { calendar.date(byAdding: .day, value: $0 - firstOffset, to: monthStart)! }
-    }
-    // 星期始终从周一开始，与下方日期网格的偏移计算保持一致。
-    private var weekdays: [String] {
-        language == .english ? ["M", "T", "W", "T", "F", "S", "S"] : ["一", "二", "三", "四", "五", "六", "日"]
-    }
-
-    var body: some View {
-        VStack(spacing: 6) {
-            LazyVGrid(columns: Array(repeating: GridItem(.fixed(26), spacing: 3), count: 7), spacing: 4) {
-                // 英文缩写中 T 和 S 会重复，使用位置作为稳定标识。
-                ForEach(Array(weekdays.enumerated()), id: \.offset) { _, weekday in
-                    Text(weekday)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(PanelStyle.secondary)
-                        .frame(width: 26, height: 18)
-                }
-                ForEach(cells, id: \.self) { day in
-                    let currentMonth = calendar.component(.month, from: day) == calendar.component(.month, from: month)
-                    let disabled = !currentMonth || day < minimum || day > maximum
-                    // 相邻月份的占位日期不重复绘制区间或选中端点。
-                    let inRange = currentMonth && day >= min(start, end) && day <= max(start, end)
-                    let selected = currentMonth && (calendar.isDate(day, inSameDayAs: start) || calendar.isDate(day, inSameDayAs: end))
-                    Button { if !disabled { onSelect(day) } } label: {
-                        Text("\(calendar.component(.day, from: day))")
-                            .font(.system(size: 11, weight: selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? PanelStyle.prominentInk : (disabled ? PanelStyle.secondary.opacity(0.28) : PanelStyle.ink))
-                            .frame(width: 26, height: 26)
-                            .background {
-                                if selected {
-                                    // 起止端点使用应用的深浅自适应反白颜色。
-                                    Circle().fill(PanelStyle.prominentFill)
-                                } else if inRange {
-                                    RoundedRectangle(cornerRadius: 5).fill(PanelStyle.surface)
-                                }
-                            }
-                    }
-                    .buttonStyle(CalendarHoverButtonStyle(circular: true, selected: selected))
-                    .disabled(disabled)
-                }
-            }
-        }
-    }
-}
-
-/// 日历按钮只叠加轻微的中性色悬停效果，不改变日期网格布局或选中状态。
-private struct CalendarHoverButtonStyle: ButtonStyle {
-    var circular = false
-    var selected = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        CalendarHoverButtonBody(configuration: configuration, circular: circular, selected: selected)
-    }
-
-    private struct CalendarHoverButtonBody: View {
-        let configuration: ButtonStyle.Configuration
-        let circular: Bool
-        let selected: Bool
-        @Environment(\.isEnabled) private var isEnabled
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        @StateObject private var hover = PanelRowHoverState()
-
-        var body: some View {
-            configuration.label
-                .background {
-                    // 悬停前后保留同一个固定尺寸的背景，避免弹窗重新测量导致跳动；
-                    // 背景放在图标和日期文字后面，不会把内容遮住。
-                    if circular {
-                        Circle().fill(PanelStyle.ink.opacity(isEnabled && !selected && (hover.active || configuration.isPressed) ? 0.08 : 0))
-                    } else {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(PanelStyle.controlHover.opacity(isEnabled && (hover.active || configuration.isPressed) ? 1 : 0))
-                    }
-                }
-                .onHover { hover.active = $0 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hover.active)
-        }
-    }
 }

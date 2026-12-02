@@ -990,6 +990,186 @@ struct OutputRoutingControllerTests {
         #expect(controller.state.pendingCleanup.count == 1)
         #expect(controller.state.error?.contains("无法读回实际输出") == true)
     }
+
+    @Test func sameUIDReplacementBeforeHALConfirmationAdoptsNewHandleWithoutDeclaringDisconnect() {
+        let fixture = RoutingTestHardware()
+        let controller = OutputRoutingController(hardware: fixture.hardware)
+        controller.observe(fixture.snapshot, at: start)
+        fixture.deferSelection = true
+        controller.request(.single("headphone"), at: start)
+        #expect(controller.state.phase == .awaitingHAL)
+
+        // 耳机在系统确认前重连并换了新的 AudioDeviceID（2 -> 22），UID 不变且仍在线：必须沿新句柄续写，不能误判断开。
+        fixture.outputs[1] = AudioOutput(id: 22, uid: "headphone", name: "测试耳机", transport: kAudioDeviceTransportTypeBluetooth)
+        fixture.deferSelection = false
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(0.5))
+
+        #expect(controller.state.phase == .confirmed)
+        #expect(controller.state.error == nil)
+        #expect(controller.state.confirmed?.output.id == 22)
+        #expect(controller.state.confirmed?.output.uid == "headphone")
+        #expect(fixture.selections.last == 22)
+    }
+
+    @Test func lateHALConfirmationAfterDeadlineIsRejected() {
+        let fixture = RoutingTestHardware()
+        let controller = OutputRoutingController(hardware: fixture.hardware)
+        controller.observe(fixture.snapshot, at: start)
+        fixture.deferSelection = true
+        controller.request(.single("headphone"), at: start)
+        #expect(controller.state.phase == .awaitingHAL)
+
+        // 超出确认期限后默认媒体和提示音才迟到变为目标设备：绝不能接受过期确认。
+        fixture.selected = 2
+        fixture.systemSelected = 2
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(4))
+
+        #expect(controller.state.phase == .failed)
+        #expect(controller.state.confirmed == nil)
+        #expect(controller.state.error?.contains("未在期限内确认") == true)
+    }
+
+    @Test func singleDeviceModeSuspendsAliveUnwornHeadphoneAndResumesAfterStableWear() {
+        let fixture = RoutingTestHardware()
+        fixture.worn[2] = true
+        let controller = OutputRoutingController(hardware: fixture.hardware)
+        controller.request(.single("headphone"), at: start)
+        #expect(controller.state.phase == .confirmed)
+        #expect(controller.state.confirmed?.output.uid == "headphone")
+
+        var pausedCount = 0
+        controller.beforeChanging = { pausedCount += 1 }
+
+        // 单设备模式下摘下仍在线的耳机（isAlive == true, isWorn == false）：必须立刻暂停并进入 awaitingMembers。
+        fixture.worn[2] = false
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(1))
+        #expect(pausedCount == 1)
+        #expect(controller.state.phase == .awaitingMembers)
+        #expect(controller.state.confirmed == nil)
+        #expect(controller.state.unavailableMemberUIDs == ["headphone"])
+        #expect(!controller.state.isSimultaneous)
+
+        // 戴回耳机先防抖等待 0.5 秒，稳定佩戴后恢复原单设备。
+        fixture.worn[2] = true
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(2))
+        #expect(controller.state.phase == .awaitingMembers)
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(2.6))
+        #expect(controller.state.phase == .confirmed)
+        #expect(controller.state.confirmed?.output.uid == "headphone")
+        #expect(controller.state.unavailableMemberUIDs.isEmpty)
+    }
+
+    @Test func multiOutputValidationCrossingDeadlineIsRejectedInsteadOfConfirmed() {
+        let fixture = RoutingTestHardware()
+        var mono: TimeInterval = 1_000
+        let controller = OutputRoutingController(hardware: fixture.hardware, confirmationTimeout: 3, monotonicNow: { mono })
+        controller.observe(fixture.snapshot, at: start)
+        fixture.deferSelection = true
+        controller.request(.simultaneous(["speaker", "headphone"]), at: start)
+        #expect(controller.state.phase == .awaitingHAL)
+
+        guard let aggID = fixture.created.last else {
+            Issue.record("预期已创建多设备组合")
+            return
+        }
+        // 在截止前 0.1 秒收到默认输出匹配，但多设备组校验耗时 0.5 秒跨过 3 秒截止时间：绝不能确认过期路由。
+        fixture.selected = aggID
+        fixture.systemSelected = aggID
+        mono += 2.9
+        fixture.onConfigurationRead = { _ in mono += 0.5 }
+        controller.observe(fixture.snapshot, at: start)
+
+        #expect(controller.state.phase == .failed)
+        #expect(controller.state.confirmed == nil)
+        #expect(controller.state.error?.contains("未在期限内确认") == true)
+    }
+
+    @Test func unknownWearStateAfterEarRemovalDoesNotResumeSingleOrSimultaneousPlayback() {
+        let fixture = RoutingTestHardware()
+        fixture.worn[2] = true
+        let controller = OutputRoutingController(hardware: fixture.hardware)
+        controller.request(.single("headphone"), at: start)
+        #expect(controller.state.phase == .confirmed)
+
+        // 摘耳进入 awaitingMembers 后，传感器读数变为 nil（未知）：绝不能把「未知」当成「已戴回」。
+        fixture.worn[2] = false
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(1))
+        #expect(controller.state.phase == .awaitingMembers)
+        #expect(controller.state.confirmed == nil)
+
+        fixture.worn.removeValue(forKey: 2)
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(2))
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(4))
+        #expect(controller.state.phase == .awaitingMembers)
+        #expect(controller.state.confirmed == nil)
+        #expect(controller.state.unavailableMemberUIDs == ["headphone"])
+
+        // 只有看到明确佩戴证据并稳定 0.5 秒后才恢复。
+        fixture.worn[2] = true
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(5))
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(5.6))
+        #expect(controller.state.phase == .confirmed)
+        #expect(controller.state.confirmed?.output.uid == "headphone")
+
+        // 多设备组内同样成立：摘耳后佩戴状态变为未知，仍保持排除直到再次明确佩戴。
+        controller.request(.simultaneous(["speaker", "headphone"]), at: start.addingTimeInterval(6))
+        fixture.worn[2] = false
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(7))
+        #expect(controller.state.confirmed?.output.uid == "speaker")
+        #expect(controller.state.unavailableMemberUIDs == ["headphone"])
+
+        fixture.worn.removeValue(forKey: 2)
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(8))
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(10))
+        #expect(controller.state.confirmed?.output.uid == "speaker")
+        #expect(controller.state.unavailableMemberUIDs == ["headphone"])
+    }
+
+    @Test func externalSwitchToUnwornHeadphoneSuspendsInsteadOfPlaying() {
+        let fixture = RoutingTestHardware()
+        fixture.worn[2] = false
+        let controller = OutputRoutingController(hardware: fixture.hardware)
+        controller.isUserSelectingOutput = { true }
+        controller.observe(fixture.snapshot, at: start)
+        #expect(controller.state.confirmed?.output.uid == "speaker")
+
+        // 从系统设置外部切到仍在线但未佩戴的耳机：走统一授权门控，不得直接进入 confirmed/stable 开始播放。
+        fixture.selected = 2
+        fixture.systemSelected = 2
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(1))
+        #expect(controller.state.phase == .awaitingMembers)
+        #expect(controller.state.confirmed == nil)
+        #expect(controller.state.unavailableMemberUIDs == ["headphone"])
+
+        // 戴上耳机并稳定 0.5 秒后恢复。
+        fixture.worn[2] = true
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(2))
+        controller.observe(fixture.snapshot, at: start.addingTimeInterval(2.6))
+        #expect(controller.state.phase == .confirmed)
+        #expect(controller.state.confirmed?.output.uid == "headphone")
+    }
+
+    @Test func finalWearReadCrossingDeadlineIsRejectedInsteadOfConfirmed() {
+        let fixture = RoutingTestHardware()
+        fixture.worn[2] = true
+        var mono: TimeInterval = 1_000
+        let controller = OutputRoutingController(hardware: fixture.hardware, confirmationTimeout: 3, monotonicNow: { mono })
+        controller.observe(fixture.snapshot, at: start)
+        fixture.deferSelection = true
+        controller.request(.single("headphone"), at: start)
+        #expect(controller.state.phase == .awaitingHAL)
+
+        // 默认输出在截止前 0.1 秒匹配，但最后一次佩戴读回耗时 0.5 秒跨过 3 秒截止时间：必须拒绝过期确认。
+        fixture.selected = 2
+        fixture.systemSelected = 2
+        mono += 2.9
+        fixture.onWornRead = { _ in mono += 0.5 }
+        controller.observe(fixture.snapshot, at: start)
+
+        #expect(controller.state.phase == .failed)
+        #expect(controller.state.confirmed == nil)
+        #expect(controller.state.error?.contains("未在期限内确认") == true)
+    }
 }
 /// 所有 HAL 读写都只访问内存；用独立媒体/提示音默认值测试分步确认。
 @MainActor
@@ -1011,6 +1191,8 @@ final class RoutingTestHardware {
     var afterDestroy: ((AudioDeviceID) -> Void)?
     var afterCreate: ((AudioDeviceID) -> Void)?
     var afterSelection: ((AudioDeviceID) -> Void)?
+    var onConfigurationRead: ((AudioDeviceID) -> Void)?
+    var onWornRead: ((AudioDeviceID) -> Void)?
     var worn: [AudioDeviceID: Bool] = [:]
     var failSystemRead = false
     var failSnapshot = false
@@ -1055,8 +1237,12 @@ final class RoutingTestHardware {
             if self.failSystemRead { throw AudioFailure("读取音频属性失败", status: HAL.badObjectStatus) }
             return self.systemSelected
         },
-            activePlaybackDeviceIDs: { self.activePlayback }, isWorn: { self.worn[$0] }, sampleRate: { _ in 48_000 },
+            activePlaybackDeviceIDs: { self.activePlayback }, isWorn: { id in
+                self.onWornRead?(id)
+                return self.worn[id]
+            }, sampleRate: { _ in 48_000 },
             isAlive: { !self.offline.contains($0) }, configuration: { id in
+                self.onConfigurationRead?(id)
                 guard let composition = self.compositions[id],
                       let members = composition[kAudioAggregateDeviceSubDeviceListKey] as? [[String: Any]] else {
                     throw AudioFailure("组合配置不存在")

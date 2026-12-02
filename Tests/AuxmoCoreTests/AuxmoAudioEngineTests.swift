@@ -789,12 +789,19 @@ struct AuxmoAudioEngineTests {
 
         // 同 UID 换新 HAL AudioDeviceID（模拟蓝牙/USB 重新枚举）：运行中 Sink 原地迁移且保留活跃边。
         let renumberedSpeaker = AudioOutput(id: 101, uid: "speaker", name: "Mac 扬声器", transport: kAudioDeviceTransportTypeBuiltIn)
-        engine.updatePhysicalOutputs([renumberedSpeaker, harness.headphone, harness.usb])
+        let coordinator = harness.makeCoordinator(engine: engine)
+        let inventory = [renumberedSpeaker, harness.headphone, harness.usb]
+        engine.updatePhysicalOutputs(inventory)
+        #expect(engine.sink(for: "speaker")?.output.id == harness.speaker.id)
+        coordinator.observePhysicalOutputs(inventory)
         #expect(engine.sink(for: "speaker")?.output.id == 101)
         #expect(engine.sink(for: "speaker")?.activeSourceIDs.count == 1)
 
-        // 设备突然离线且硬件不再产生任何回调：updatePhysicalOutputs 立即强制停掉并清理旧 Sink。
-        engine.updatePhysicalOutputs([harness.headphone, harness.usb])
+        // 没有后续回调时，设备清单不销毁资源，协调器推进离线清理。
+        let remaining = [harness.headphone, harness.usb]
+        engine.updatePhysicalOutputs(remaining)
+        #expect(engine.sink(for: "speaker") != nil)
+        coordinator.observePhysicalOutputs(remaining)
         #expect(engine.sink(for: "speaker") == nil)
         try engine.shutdown()
     }
@@ -839,6 +846,127 @@ struct AuxmoAudioEngineTests {
             isConnectedBluetoothOutput: { id in id == 3 }
         )
     }
+
+    @Test @MainActor func coordinatorExecutesPlannerDirectivesWithoutUI() throws {
+        let harness = EngineTestHarness()
+        let engine = harness.makeEngine()
+        let coordinator = harness.makeCoordinator(engine: engine)
+        let group = AudioProcessGroup(id: "bundle:test.coordinator", bundleID: "test.coordinator",
+                                      processIDs: [3000], objectIDs: [700])
+        var world = harness.makeWorld(group: group)
+        coordinator.reconcile(world)
+        let session = try #require(coordinator.sessions[group.id])
+        let target = try #require(coordinator.plan.sources[group.id])
+        #expect(coordinator.plan.sessionDirectives[group.id] == .apply(target))
+        #expect(session.playbackRoute == target.playbackRoute)
+        #expect(coordinator.plan.edges.map(\.sinkUID) == engine.activeSinkUIDs)
+
+        // 不可信快照应生成明确的静音保持指令，而不是把没有边误作释放 Tap。
+        world.existingSessionModes = [group.id: .mixing]
+        world.audioSnapshot = nil
+        coordinator.reconcile(world)
+        #expect(coordinator.plan.sessionDirectives[group.id] == .preserveMuted)
+        #expect(coordinator.sessions[group.id] === session)
+        #expect(session.isSuspendedForOutputChange)
+        #expect(harness.createdTaps == 1)
+
+        world = harness.makeWorld(group: group)
+        world.existingSessionModes = [group.id: .mixing]
+        coordinator.reconcile(world)
+        #expect(coordinator.sessions[group.id] === session)
+        // Phase 2：未收到目标设备真实回调与本代帧前，候选边保持静音准备，绝不提前提交。
+        #expect(coordinator.hasPendingOutputSwitch)
+        #expect(!session.isActive)
+        harness.pumpSource(tapID: 1, amplitude: 0.4, frames: 1_024)
+        _ = harness.pullSink(deviceID: harness.speaker.id, frames: 512)
+        coordinator.reconcile(world)
+        #expect(!coordinator.hasPendingOutputSwitch)
+        #expect(session.isActive)
+        #expect(harness.createdTaps == 1)
+        try coordinator.shutdown()
+        #expect(coordinator.sessions.isEmpty)
+        #expect(harness.liveCallbackCount == 0)
+    }
+
+    @Test @MainActor func coordinatorRetainsOnlyUnreleasedResourcesAfterFailedStartup() throws {
+        let harness = EngineTestHarness()
+        let engine = harness.makeEngine()
+        let coordinator = harness.makeCoordinator(engine: engine)
+        let group = AudioProcessGroup(id: "bundle:test.failure", bundleID: "test.failure",
+                                      processIDs: [3003], objectIDs: [703])
+        let world = harness.makeWorld(group: group)
+        harness.validateOutputError = AudioFailure("校验失败")
+        for _ in 0..<100 { coordinator.reconcile(world) }
+        #expect(coordinator.sessions.isEmpty)
+        #expect(engine.registeredSessionCount == 0)
+        #expect(harness.liveCallbackCount == 0)
+
+        // Sink 启动失败必须释放回调，但保留防外放的静音 Tap；注销失败时不能把它藏起来。
+        harness.validateOutputError = nil
+        harness.failSinkStartForDeviceID = harness.speaker.id
+        coordinator.reconcile(world)
+        let session = try #require(coordinator.sessions[group.id])
+        #expect(session.isSuspendedForOutputChange)
+        #expect(harness.liveCallbackCount == 0)
+        harness.failTapDestroy = true
+        #expect(throws: AudioResourceFailures.self) { try coordinator.shutdown() }
+        #expect(coordinator.sessions[group.id] === session)
+        #expect(coordinator.cleanupErrors[group.id] != nil)
+        harness.failTapDestroy = false
+        try coordinator.shutdown()
+        #expect(coordinator.sessions.isEmpty)
+        #expect(coordinator.cleanupErrors.isEmpty)
+        #expect(engine.registeredSessionCount == 0)
+    }
+
+    @Test @MainActor func startFailureOnOutputValidationDoesNotLeakSessionsOrRetainMemory() throws {
+        let harness = EngineTestHarness()
+        harness.validateOutputError = AudioFailure("模拟输出设备校验失败")
+        let engine = harness.makeEngine()
+        let group = AudioProcessGroup(id: "bundle:com.test.leak", bundleID: "com.test.leak",
+                                      processIDs: [3001], objectIDs: [701])
+        var weakRefs: [() -> EngineApplicationSession?] = []
+        for _ in 0..<100 {
+            do {
+                let session = engine.makeSession(group: group, output: harness.speaker, mode: .mixing)
+                weakRefs.append { [weak session] in session }
+                #expect(throws: AudioFailure.self) { try session.start() }
+            }
+        }
+        // 启动失败后引擎不能继续强引用已释放会话，且对象本身应已被 ARC 回收。
+        #expect(engine.registeredSessionCount == 0)
+        #expect(engine.diagnosticSnapshot.activeSourceCount == 0)
+        #expect(weakRefs.allSatisfy { $0() == nil })
+        try engine.shutdown()
+    }
+
+    @Test @MainActor func transientSinkMigrationFailureAllowsRebindWithoutLatchingPermanentError() throws {
+        let harness = EngineTestHarness()
+        let engine = harness.makeEngine()
+        let group = AudioProcessGroup(id: "bundle:com.test.transient-sink", bundleID: "com.test.transient-sink",
+                                      processIDs: [3002], objectIDs: [702])
+        let session = engine.makeSession(group: group, output: harness.speaker, mode: .mixing)
+        try session.start()
+        #expect(!session.needsOutputRebind(for: .single(harness.speaker)))
+
+        // 模拟同 UID 换新句柄瞬间 startIO 短暂失败：旧 Sink 被清理且无法当场重连。
+        let renumbered = AudioOutput(id: 101, uid: "speaker", name: "Mac 扬声器", transport: kAudioDeviceTransportTypeBuiltIn)
+        harness.failSinkStartForDeviceID = 101
+        let coordinator = harness.makeCoordinator(engine: engine)
+        coordinator.observePhysicalOutputs([renumbered, harness.headphone, harness.usb])
+        #expect(engine.sink(for: "speaker") == nil)
+        #expect(session.needsOutputRebind(for: .single(renumbered)))
+        // 直接检查健康状态应返回可重试的 ApplicationRoutePending，不能抛不可恢复的 AudioFailure。
+        #expect(throws: ApplicationRoutePending.self) { try session.checkHealth(expectingAudio: false) }
+
+        // 硬件就绪后通过 switchOutput 立即重绑恢复。
+        harness.failSinkStartForDeviceID = nil
+        try session.switchOutput(to: renumbered, playbackRoute: .single(renumbered))
+        #expect(!session.needsOutputRebind(for: .single(renumbered)))
+        #expect(engine.sink(for: "speaker")?.output.id == 101)
+        try session.checkHealth(expectingAudio: false)
+        try engine.shutdown()
+    }
 }
 
 @MainActor
@@ -861,6 +989,10 @@ private final class EngineTestHarness {
     var createdTaps = 0
     var stoppedSourceCaptures = 0
     var sinkCreatedDevices: [AudioDeviceID] = []
+    var validateOutputError: Error?
+    var failSinkStartForDeviceID: AudioDeviceID?
+    var failTapDestroy = false
+    var liveCallbackCount: Int { sourceCallbacks.count + sinkCallbacks.count }
 
     private var nextTapID: AudioObjectID = 1
     private var nextCaptureAggID: AudioDeviceID = 500
@@ -895,7 +1027,7 @@ private final class EngineTestHarness {
             stopIO: { _, _ in self.stoppedSourceCaptures += 1; return noErr },
             destroyIO: { deviceID, _ in self.sourceCallbacks.removeValue(forKey: deviceID); return noErr },
             destroyAggregate: { _ in noErr },
-            destroyTap: { _ in noErr },
+            destroyTap: { _ in self.failTapDestroy ? kAudioHardwareIllegalOperationError : noErr },
             deviceExists: { _ in false },
             tapExists: { _ in false },
             processRoutes: { _ in [] }
@@ -908,11 +1040,15 @@ private final class EngineTestHarness {
                 self.sinkCallbacks[deviceID] = (proc, ctx)
                 return proc
             },
-            startIO: { _, _ in noErr },
+            startIO: { deviceID, _ in
+                if self.failSinkStartForDeviceID == deviceID { return kAudioHardwareNotRunningError }
+                return noErr
+            },
             stopIO: { _, _ in noErr },
             destroyIO: { deviceID, _ in self.sinkCallbacks.removeValue(forKey: deviceID); return noErr },
             deviceExists: { _ in false },
             validateOutput: { output in
+                if let error = self.validateOutputError { throw error }
                 if output.isAggregate { throw AudioFailure("不允许聚合作为物理 Sink") }
             }
         )
@@ -925,6 +1061,29 @@ private final class EngineTestHarness {
         )
         engine.updatePhysicalOutputs([speaker, headphone, usb])
         return engine
+    }
+
+    func makeWorld(group: AudioProcessGroup) -> AudioEngineWorld {
+        var mix = ApplicationMixState()
+        mix.enable(outputUID: speaker.uid)
+        let row = ApplicationAudioRow(id: group.id, bundleID: group.bundleID, name: "Player",
+                                      applicationURL: nil, group: group, isRunningOutput: true)
+        return AudioEngineWorld(excludedPID: 99_999,
+            audioSnapshot: SystemAudioSnapshot(outputs: [speaker], selectedID: speaker.id, controls: [:]),
+            confirmedRoute: ConfirmedOutputRoute(intent: .single(speaker.uid), output: speaker, aggregate: nil),
+            applications: [row], mixStates: [row.id: mix])
+    }
+
+    func makeCoordinator(engine: AuxmoAudioEngine) -> AudioSessionCoordinator {
+        let hardware = MultiOutputHardware(
+            snapshot: { SystemAudioSnapshot(outputs: [self.speaker], selectedID: self.speaker.id, controls: [:]) },
+            selectedSystemOutputID: { self.speaker.id }, sampleRate: { _ in 48_000 }, isAlive: { _ in true },
+            configuration: { _ in throw AudioFailure("夹具没有公共组合") },
+            create: { _ in throw AudioFailure("夹具不创建公共组合") },
+            select: { _ in }, destroy: { _ in })
+        return AudioSessionCoordinator(engine: engine, routing: OutputRoutingController(hardware: hardware), now: Date.init) {
+            engine.makeSession(group: $0, output: $1, playbackRoute: $2, mode: $3)
+        }
     }
 
     func pumpSource(tapID: AudioObjectID, amplitude: Float, frames: Int) {

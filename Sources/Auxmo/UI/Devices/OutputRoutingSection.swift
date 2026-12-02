@@ -115,7 +115,7 @@ struct OutputRoutingSection: View {
                     .font(PanelStyle.captionFont).foregroundStyle(PanelStyle.secondary)
                     .padding(.horizontal, PanelMetrics.horizontalInset)
             }
-            if routing.phase == .awaitingMembers {
+            if routing.phase == .awaitingMembers, routing.isSimultaneous {
                 Text(L10n.text("已选设备均暂不可用，等待原设备恢复", language: language))
                     .font(PanelStyle.captionFont).foregroundStyle(PanelStyle.secondary)
                     .padding(.horizontal, PanelMetrics.horizontalInset)

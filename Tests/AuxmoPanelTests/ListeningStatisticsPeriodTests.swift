@@ -37,6 +37,39 @@ struct ListeningStatisticsPeriodTests {
         #expect(!presentation.allApplications)
     }
 
+    @Test @MainActor func browsingCustomDatesDoesNotChangeAppliedRange() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Asia/Shanghai"))
+        let start = try #require(calendar.date(from: DateComponents(year: 2026, month: 11, day: 24)))
+        let end = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 2)))
+        let range = ListeningDateRange(start: start, end: end, now: end, calendar: calendar)
+        let presentation = ListeningStatisticsPresentation()
+        var draft = ListeningDateDraft(range: range, calendar: calendar)
+
+        draft.shiftMonth(by: 1, calendar: calendar)
+        #expect(calendar.component(.month, from: draft.visibleMonth) == 12)
+        draft.select(end, calendar: calendar)
+        #expect(draft.start == end && draft.end == end)
+        draft.select(start, calendar: calendar)
+        #expect(draft.start == start && draft.end == end)
+        #expect(presentation.period == .week)
+        #expect(presentation.customRange == nil)
+
+        presentation.applyCustomRange(draft.start...draft.end, now: end, calendar: calendar)
+        #expect(presentation.period == .custom)
+        #expect(presentation.customRange == start...end)
+        presentation.hoveredChartDate = start
+        presentation.allApplications = true
+        draft.select(end, calendar: calendar)
+        #expect(presentation.customRange == start...end)
+
+        // 再次应用自定义范围也更新查询，且清除旧范围的悬停和展开状态。
+        presentation.applyCustomRange(draft.start...draft.end, now: end, calendar: calendar)
+        #expect(presentation.customRange == end...end)
+        #expect(presentation.hoveredChartDate == nil)
+        #expect(!presentation.allApplications)
+    }
+
     @Test func shortcutsUseCalendarBoundaries() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try #require(TimeZone(identifier: "Asia/Shanghai"))
@@ -81,7 +114,7 @@ struct ListeningStatisticsPeriodTests {
         #expect(days.map { calendar.component(.day, from: $0) } == [4, 5, 6, 7, 8, 9, 10])
         // 按日历加一天，夏令时开始的这一天只有 23 小时，不能以固定 86400 秒递增。
         #expect(days[5].timeIntervalSince(days[4]) == 23 * 60 * 60)
-        let centers = ListeningStatisticsPeriod.week.axisDates(for: days, calendar: calendar)
+        let centers = ListeningStatisticsPeriod.axisDates(for: days, calendar: calendar)
         #expect(centers.count == days.count)
         for (day, center) in zip(days, centers) {
             let interval = try #require(calendar.dateInterval(of: .day, for: day))
@@ -111,6 +144,50 @@ struct ListeningStatisticsPeriodTests {
         #expect(store.activeDayCount(since: days[0], calendar: calendar) == 2)
         #expect(store.deviceSummaries(since: days[0]).first?.seconds == 180)
         #expect(store.applicationSummaries(since: days[0]).first?.seconds == 180)
+    }
+
+    @Test @MainActor func summaryRespectsScopeRangeAndDataChanges() throws {
+        let domain = "auxmo.statistics.summary.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Asia/Shanghai"))
+        let start = try #require(calendar.date(from: DateComponents(year: 2026, month: 11, day: 24)))
+        let previousStart = try #require(calendar.date(byAdding: .day, value: -1, to: start))
+        let until = try #require(calendar.date(byAdding: .day, value: 1, to: start))
+        let sample = start.addingTimeInterval(60 * 60)
+        defaults.set(try JSONEncoder().encode([bucket(at: previousStart, seconds: 90)]),
+                     forKey: "com.colin0v0.auxmo.listeningStatistics.v1")
+        let store = ListeningStatisticsStore(defaults: defaults)
+        let output = AudioOutput(id: 1, uid: "test-output", name: "测试耳机", transport: kAudioDeviceTransportTypeBluetooth)
+        let app = ApplicationAudioRow(id: "test-app", bundleID: "test-app", name: "测试应用",
+                                      applicationURL: nil, group: nil, isRunningOutput: true)
+        func summary(_ scope: ListeningStatisticsScope) -> ListeningStatisticsSummary {
+            store.summary(since: start, until: until, previousStart: previousStart, calendar: calendar, scope: scope)
+        }
+        let deviceScope = ListeningStatisticsScope.device(output.uid)
+        #expect(summary(deviceScope).totalSeconds == 0)
+        #expect(summary(deviceScope).previousSeconds == 90)
+        store.record(at: sample, outputs: [output], applications: [app])
+        store.record(at: sample.addingTimeInterval(15), outputs: [output], applications: [app])
+        let result = summary(deviceScope)
+        #expect(result.totalSeconds == 15)
+        #expect(result.dailyTotals == [start: 15])
+        #expect(result.heatmap.flatMap { $0 }.reduce(0, +) == 0.25)
+        #expect(result.sessionDurations == [15])
+        #expect(result.applications.map(\.id) == [app.id])
+        #expect(result.devices.isEmpty)
+        #expect(summary(.application("unknown")).totalSeconds == 0)
+        #expect(summary(.application(app.id)).devices.map(\.id) == [output.uid])
+        let clipped = store.summary(since: sample.addingTimeInterval(5), until: sample.addingTimeInterval(10),
+                                    previousStart: sample, calendar: calendar, scope: deviceScope)
+        #expect(clipped.totalSeconds == 5)
+        #expect(clipped.applications.map(\.seconds) == [5])
+        #expect(clipped.applications.first?.lastUsed == sample.addingTimeInterval(10))
+        #expect(summary(deviceScope).totalSeconds == 15)
+        try store.clearAll()
+        #expect(summary(deviceScope).totalSeconds == 0)
+        #expect(summary(deviceScope).previousSeconds == 0)
     }
 
     @Test @MainActor func simultaneousAppsAndDevicesCountElapsedTimeOnce() throws {

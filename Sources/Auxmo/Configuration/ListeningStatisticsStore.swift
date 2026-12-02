@@ -82,6 +82,17 @@ enum ListeningStatisticsScope: Hashable {
     }
 }
 
+/// 同一个日期范围和详情筛选共享一份汇总，不把查询交给各个 SwiftUI 子视图。
+struct ListeningStatisticsSummary {
+    let totalSeconds: Double
+    let previousSeconds: Double
+    let dailyTotals: [Date: Double]
+    let heatmap: [[Double]]
+    let sessionDurations: [Double]
+    let devices: [ListeningDeviceSummary]
+    let applications: [ListeningApplicationSummary]
+}
+
 /// 一次采样中某个应用实际确认的输出设备。
 struct ListeningPlaybackObservation {
     let application: ApplicationAudioRow
@@ -91,8 +102,18 @@ struct ListeningPlaybackObservation {
 /// 本机统计存储：只保留 Auxmo 观察到的音频流，不读取或上传健康数据。
 @MainActor
 final class ListeningStatisticsStore: ObservableObject {
-    @Published private(set) var buckets: [ListeningStatisticsBucket] = []
+    private var buckets: [ListeningStatisticsBucket] = []
     @Published private(set) var readError: String?
+
+    private struct SummaryQuery: Equatable {
+        let since: Date
+        let until: Date
+        let previousStart: Date
+        let calendar: Calendar
+        let scope: ListeningStatisticsScope?
+    }
+    // 只缓存最近一次查询，不随日期组合或详情数量增长；真实采样和清空数据时失效。
+    private var cachedSummary: (query: SummaryQuery, value: ListeningStatisticsSummary)?
 
     private static let storageKey = "com.colin0v0.auxmo.listeningStatistics.v1"
     // 新记录按采样片段保存真实时间并集；旧桶无法还原重叠关系，单独保留。
@@ -201,6 +222,7 @@ final class ListeningStatisticsStore: ObservableObject {
             persist()
             lastPersistAt = now
         }
+        cachedSummary = nil
         objectWillChange.send()
     }
 
@@ -211,71 +233,87 @@ final class ListeningStatisticsStore: ObservableObject {
 
     /// 应用与设备按各自的活跃时间统计，允许同时使用，因此各项占比不一定互斥。
     func deviceSummaries(since: Date? = nil, until: Date? = nil, scope: ListeningStatisticsScope? = nil) -> [ListeningDeviceSummary] {
-        let metadata = Dictionary(grouping: buckets, by: \.deviceUID)
-        return metadata.compactMap { uid, rows in
-            let scopedLegacy = legacyBuckets.filter { $0.deviceUID == uid && (scope == nil || scope!.matches($0)) }
-            let old = legacyDimensionSeconds(rows: scopedLegacy, since: since, until: until)
-            let matchingInterval: (Interval) -> Bool = { interval in
-                guard interval.devices.contains(uid), self.matches(interval, scope: scope) else { return false }
-                if case .application(let app) = scope { return self.containsPair(interval, application: app, device: uid) }
-                return true
-            }
-            let recent = intervalSeconds(since: since, until: until, matching: matchingInterval)
-            let seconds = old + recent
-            guard seconds > 0, let latestRow = rows.last else { return nil }
-            let scopedRows = rows.filter { (scope == nil || scope!.matches($0)) && (until == nil || $0.start < until!) }
-            let lastFromBuckets = scopedRows.map(\.start).max()
-            let lastFromIntervals = intervals
-                .filter { matchingInterval($0) && (since == nil || $0.end > since!) && (until == nil || $0.start < until!) }
-                .map { min($0.end, until ?? $0.end) }
-                .max()
-            guard let last = [lastFromBuckets, lastFromIntervals].compactMap({ $0 }).max() else { return nil }
-            return ListeningDeviceSummary(id: uid, name: latestRow.deviceName, kind: latestRow.deviceKind,
-                                          seconds: seconds, lastUsed: last)
-        }.sorted { $0.seconds > $1.seconds }
+        ranking(.device, since: since, until: until, scope: scope).map {
+            ListeningDeviceSummary(id: $0.bucket.deviceUID, name: $0.bucket.deviceName, kind: $0.bucket.deviceKind,
+                                   seconds: $0.seconds, lastUsed: $0.lastUsed)
+        }
     }
 
     func applicationSummaries(since: Date? = nil, until: Date? = nil, scope: ListeningStatisticsScope? = nil) -> [ListeningApplicationSummary] {
-        let metadata = Dictionary(grouping: buckets, by: \.applicationID)
-        return metadata.compactMap { id, rows in
-            let scopedLegacy = legacyBuckets.filter { $0.applicationID == id && (scope == nil || scope!.matches($0)) }
-            let old = legacyDimensionSeconds(rows: scopedLegacy, since: since, until: until)
-            let matchingInterval: (Interval) -> Bool = { interval in
-                guard interval.applications.contains(id), self.matches(interval, scope: scope) else { return false }
-                if case .device(let uid) = scope { return self.containsPair(interval, application: id, device: uid) }
-                return true
+        ranking(.application, since: since, until: until, scope: scope).map {
+            ListeningApplicationSummary(id: $0.bucket.applicationID, name: $0.bucket.applicationName,
+                                        seconds: $0.seconds, lastUsed: $0.lastUsed)
+        }
+    }
+
+    private enum RankingDimension {
+        case device, application
+
+        func id(in bucket: ListeningStatisticsBucket) -> String {
+            self == .device ? bucket.deviceUID : bucket.applicationID
+        }
+
+        func ids(in interval: Interval, scope: ListeningStatisticsScope?) -> [String] {
+            // 只给实际配对的应用/设备累计时长。无配对字段的旧片段沿用原有估算口径。
+            switch (self, scope, interval.applicationDevices) {
+            case let (.device, .application(app), routes?): return routes[app] ?? []
+            case let (.application, .device(uid), routes?):
+                return interval.applications.filter { routes[$0]?.contains(uid) == true }
+            case (.device, _, _): return interval.devices
+            case (.application, _, _): return interval.applications
             }
-            let recent = intervalSeconds(since: since, until: until, matching: matchingInterval)
-            let seconds = old + recent
-            guard seconds > 0, let latestRow = rows.last else { return nil }
-            let scopedRows = rows.filter { (scope == nil || scope!.matches($0)) && (until == nil || $0.start < until!) }
-            let lastFromBuckets = scopedRows.map(\.start).max()
-            let lastFromIntervals = intervals
-                .filter { matchingInterval($0) && (since == nil || $0.end > since!) && (until == nil || $0.start < until!) }
-                .map { min($0.end, until ?? $0.end) }
-                .max()
-            guard let last = [lastFromBuckets, lastFromIntervals].compactMap({ $0 }).max() else { return nil }
-            return ListeningApplicationSummary(id: id, name: latestRow.applicationName, seconds: seconds, lastUsed: last)
+        }
+    }
+
+    private struct RankingEntry {
+        let bucket: ListeningStatisticsBucket
+        let seconds: Double
+        let lastUsed: Date
+    }
+
+    private func ranking(_ dimension: RankingDimension, since: Date?, until: Date?,
+                         scope: ListeningStatisticsScope?) -> [RankingEntry] {
+        // 整个排行各扫一遍时间片和桶，不再为每个应用/设备重新扫描全量历史。
+        var secondsByID: [String: Double] = [:]
+        var lastUsedByID: [String: Date] = [:]
+        for interval in intervals {
+            let start = max(interval.start, since ?? interval.start)
+            let end = min(interval.end, until ?? interval.end)
+            guard start < end, matches(interval, scope: scope) else { continue }
+            let seconds = end.timeIntervalSince(start)
+            for id in dimension.ids(in: interval, scope: scope) {
+                secondsByID[id, default: 0] += seconds
+                lastUsedByID[id] = max(lastUsedByID[id, default: end], end)
+            }
+        }
+
+        // 旧版没有采样级重叠信息，每个对象在同一时间桶只取最长记录。
+        var legacyByID: [String: [Date: Double]] = [:]
+        for bucket in legacyBuckets where scope?.matches(bucket) != false {
+            if let since, bucket.start < since { continue }
+            if let until, bucket.start >= until { continue }
+            let id = dimension.id(in: bucket)
+            let seconds = legacyByID[id]?[bucket.start] ?? bucket.seconds
+            legacyByID[id, default: [:]][bucket.start] = max(seconds, bucket.seconds)
+        }
+        for (id, values) in legacyByID {
+            secondsByID[id, default: 0] += values.values.reduce(0, +)
+        }
+
+        var metadata: [String: ListeningStatisticsBucket] = [:]
+        for bucket in buckets {
+            let id = dimension.id(in: bucket)
+            guard secondsByID[id, default: 0] > 0 else { continue }
+            // 显示名仍取最后写入的元数据，最近使用时间则要满足当前筛选和结束边界。
+            metadata[id] = bucket
+            if let until, bucket.start >= until { continue }
+            guard scope?.matches(bucket) != false else { continue }
+            lastUsedByID[id] = max(lastUsedByID[id, default: bucket.start], bucket.start)
+        }
+        return metadata.compactMap { id, bucket in
+            guard let lastUsed = lastUsedByID[id] else { return nil }
+            return RankingEntry(bucket: bucket, seconds: secondsByID[id]!, lastUsed: lastUsed)
         }.sorted { $0.seconds > $1.seconds }
-    }
-
-    private func legacyDimensionSeconds(rows: [ListeningStatisticsBucket], since: Date?, until: Date?) -> Double {
-        let selected = rows.filter { (since == nil || $0.start >= since!) && (until == nil || $0.start < until!) }
-        return Dictionary(grouping: selected, by: \.start).values.reduce(0) { total, bucket in
-            total + bucket.map(\.seconds).max()!
-        }
-    }
-
-    private func intervalSeconds(since: Date?, until: Date?, matching: (Interval) -> Bool) -> Double {
-        intervals.filter(matching).reduce(0) { result, interval in
-            result + max(0, min(interval.end, until ?? interval.end).timeIntervalSince(max(interval.start, since ?? interval.start)))
-        }
-    }
-
-    private func containsPair(_ interval: Interval, application: String, device: String) -> Bool {
-        if let routes = interval.applicationDevices { return routes[application]?.contains(device) == true }
-        // 旧版只有两个集合，保留原有历史估算；不把它标记为新采样的精确配对。
-        return interval.applications.contains(application) && interval.devices.contains(device)
     }
 
     private func matches(_ interval: Interval, scope: ListeningStatisticsScope?) -> Bool {
@@ -316,13 +354,46 @@ final class ListeningStatisticsStore: ObservableObject {
         return result
     }
 
+    func summary(since: Date, until: Date, previousStart: Date, calendar: Calendar,
+                 scope: ListeningStatisticsScope?) -> ListeningStatisticsSummary {
+        let query = SummaryQuery(since: since, until: until, previousStart: previousStart, calendar: calendar, scope: scope)
+        if let cachedSummary, cachedSummary.query == query { return cachedSummary.value }
+
+        // 先按自然小时切分一次，供总时长、图表、热力图和会话共同使用。
+        let pieces = totals(since: since, until: until, scope: scope, calendar: calendar)
+        let devices: [ListeningDeviceSummary]
+        let applications: [ListeningApplicationSummary]
+        switch scope {
+        case .device:
+            devices = []
+            applications = applicationSummaries(since: since, until: until, scope: scope)
+        case .application:
+            devices = deviceSummaries(since: since, until: until, scope: scope)
+            applications = []
+        case nil:
+            devices = deviceSummaries(since: since, until: until)
+            applications = applicationSummaries(since: since, until: until)
+        }
+        let value = ListeningStatisticsSummary(
+            totalSeconds: pieces.reduce(0) { $0 + $1.1 },
+            previousSeconds: totalSeconds(since: previousStart, until: since, scope: scope),
+            dailyTotals: dailyTotals(for: pieces, calendar: calendar),
+            heatmap: heatmap(for: pieces, calendar: calendar),
+            sessionDurations: sessionDurations(for: pieces), devices: devices, applications: applications)
+        cachedSummary = (query, value)
+        return value
+    }
+
     /// 合并连续采样片段；旧桶仅能按时间桶间距推算，不能视作精确播放会话。
     func sessionDurations(since: Date? = nil, until: Date? = nil, scope: ListeningStatisticsScope? = nil) -> [Double] {
-        let pieces = totals(since: since, until: until, scope: scope).sorted { $0.0 < $1.0 }
+        sessionDurations(for: totals(since: since, until: until, scope: scope))
+    }
+
+    private func sessionDurations(for pieces: [(Date, Double)]) -> [Double] {
         var result: [Double] = []
         var current = 0.0
         var previous: Date?
-        for (start, seconds) in pieces {
+        for (start, seconds) in pieces.sorted(by: { $0.0 < $1.0 }) {
             if let previous, start.timeIntervalSince(previous) > bucketLength * 2 {
                 result.append(current)
                 current = 0
@@ -345,16 +416,23 @@ final class ListeningStatisticsStore: ObservableObject {
         dailyTotals(since: since, calendar: calendar).count
     }
     func dailyTotals(since: Date? = nil, until: Date? = nil, calendar: Calendar = .current, scope: ListeningStatisticsScope? = nil) -> [Date: Double] {
-        Dictionary(grouping: totals(since: since, until: until, scope: scope, calendar: calendar), by: { calendar.startOfDay(for: $0.0) })
-            .mapValues { $0.reduce(0) { $0 + $1.1 } }
+        dailyTotals(for: totals(since: since, until: until, scope: scope, calendar: calendar), calendar: calendar)
+    }
+    private func dailyTotals(for pieces: [(Date, Double)], calendar: Calendar) -> [Date: Double] {
+        pieces.reduce(into: [:]) { result, piece in
+            result[calendar.startOfDay(for: piece.0), default: 0] += piece.1
+        }
     }
     func totalSeconds(since: Date? = nil, until: Date? = nil, scope: ListeningStatisticsScope? = nil) -> Double {
         totals(since: since, until: until, scope: scope).reduce(0) { $0 + $1.1 }
     }
     /// 返回星期 × 小时的分钟数，数据按实际时间片去重。
     func heatmap(since: Date? = nil, until: Date? = nil, calendar: Calendar = .current, scope: ListeningStatisticsScope? = nil) -> [[Double]] {
+        heatmap(for: totals(since: since, until: until, scope: scope, calendar: calendar), calendar: calendar)
+    }
+    private func heatmap(for pieces: [(Date, Double)], calendar: Calendar) -> [[Double]] {
         var result = Array(repeating: Array(repeating: 0.0, count: 24), count: 7)
-        for (date, seconds) in totals(since: since, until: until, scope: scope, calendar: calendar) {
+        for (date, seconds) in pieces {
             let weekday = (calendar.component(.weekday, from: date) + 5) % 7
             result[weekday][calendar.component(.hour, from: date)] += seconds / 60
         }
@@ -387,6 +465,7 @@ final class ListeningStatisticsStore: ObservableObject {
         lastSampleAt = nil
         lastPersistAt = nil
         hasUnpersistedChanges = false
+        cachedSummary = nil
         readError = nil
         defaults.removeObject(forKey: Self.storageKey)
         defaults.removeObject(forKey: Self.intervalsKey)

@@ -167,6 +167,21 @@ public struct PlannedRouteEdge: Equatable, Sendable {
     }
 }
 
+/// 图中的会话生命周期指令；目标图没有播放边时，仍可能必须保留静音 Tap。
+public enum AudioSessionDirective: Equatable, Sendable {
+    public enum ReleaseReason: Equatable, Sendable {
+        case ordinary
+        case outputChanged
+        case mixerConflict
+        case failure(String)
+    }
+
+    case keep
+    case preserveMuted
+    case release(ReleaseReason)
+    case apply(PlannedSourceNode)
+}
+
 /// 一次完整音频图编译产出的不可变拓扑计划。
 public struct AudioGraphPlan: Equatable, Sendable {
     public static let empty = AudioGraphPlan(sources: [:], sinks: [:], edges: [], explanations: [:])
@@ -175,15 +190,18 @@ public struct AudioGraphPlan: Equatable, Sendable {
     public let sinks: [String: PlannedSinkNode]
     public let edges: [PlannedRouteEdge]
     public let explanations: [String: AudioRouteExplanation]
+    public let sessionDirectives: [String: AudioSessionDirective]
 
     public init(sources: [String: PlannedSourceNode],
                 sinks: [String: PlannedSinkNode],
                 edges: [PlannedRouteEdge],
-                explanations: [String: AudioRouteExplanation]) {
+                explanations: [String: AudioRouteExplanation],
+                sessionDirectives: [String: AudioSessionDirective] = [:]) {
         self.sources = sources
         self.sinks = sinks
         self.edges = edges
         self.explanations = explanations
+        self.sessionDirectives = sessionDirectives
     }
 
     /// 返回某个正在发声的 App 当前真实送达的物理输出设备集合（供统计与状态展示消费）。
@@ -326,6 +344,18 @@ public struct AudioSinkResourceSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+public struct AudioOutputSwitchEvent: Codable, Equatable, Sendable {
+    public enum Policy: String, Codable, Sendable { case keepPreviousUntilReady, suspendImmediately }
+    public enum Stage: String, Codable, Sendable { case prepare, firstCallback, commit, rollback, cancelled }
+
+    public let generation: UInt64
+    public let policy: Policy
+    public let stage: Stage
+    public let elapsedMilliseconds: Double
+    public let targets: [String]
+    public let reason: String?
+}
+
 /// AuxmoAudioEngine 的整体只读诊断快照。
 public struct AudioEngineDiagnosticSnapshot: Codable, Equatable, Sendable {
     public let activeSourceCount: Int
@@ -333,16 +363,20 @@ public struct AudioEngineDiagnosticSnapshot: Codable, Equatable, Sendable {
     public let activeEdgeCount: Int
     public let sinks: [AudioSinkResourceSnapshot]
     public let explanations: [AudioRouteExplanation]
+    /// 兼容之前导出的诊断 JSON；旧快照没有事务事件字段。
+    public let outputSwitchEvents: [AudioOutputSwitchEvent]?
 
     public init(activeSourceCount: Int,
                 activeSinkCount: Int,
                 activeEdgeCount: Int,
                 sinks: [AudioSinkResourceSnapshot],
-                explanations: [AudioRouteExplanation]) {
+                explanations: [AudioRouteExplanation],
+                outputSwitchEvents: [AudioOutputSwitchEvent]? = nil) {
         self.activeSourceCount = activeSourceCount
         self.activeSinkCount = activeSinkCount
         self.activeEdgeCount = activeEdgeCount
         self.sinks = sinks
         self.explanations = explanations
+        self.outputSwitchEvents = outputSwitchEvents
     }
 }

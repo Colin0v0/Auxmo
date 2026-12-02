@@ -147,6 +147,24 @@ public enum HAL {
         }
     }
 
+    public static func dictionary(_ object: AudioObjectID, _ address: AudioObjectPropertyAddress,
+                                  operation: String = "读取音频配置") throws -> CFDictionary {
+        try retryAfterServerRestart {
+            var address = address
+            var value: Unmanaged<CFDictionary>?
+            var size = UInt32(MemoryLayout<Unmanaged<CFDictionary>?>.size)
+            let status = withUnsafeMutablePointer(to: &value) {
+                AudioObjectGetPropertyData(object, &address, 0, nil, &size, $0)
+            }
+            try check(status, operation)
+            guard size == MemoryLayout<Unmanaged<CFDictionary>?>.size,
+                  let retained = value?.takeRetainedValue() else {
+                throw AudioFailure("\(operation)返回空对象")
+            }
+            return retained
+        }
+    }
+
     public static func ids(_ object: AudioObjectID, _ address: AudioObjectPropertyAddress) throws -> [AudioObjectID] {
         try retryAfterServerRestart {
             var address = address
@@ -232,8 +250,8 @@ public enum SystemAudio {
         }
         let transport: UInt32 = try HAL.read(selected, HAL.address(kAudioDevicePropertyTransportType), initial: 0)
         guard transport == kAudioDeviceTransportTypeAggregate else { return false }
-        let composition: CFDictionary = try HAL.read(selected,
-            HAL.address(kAudioAggregateDevicePropertyComposition), initial: [:] as CFDictionary)
+        let composition = try HAL.dictionary(selected,
+            HAL.address(kAudioAggregateDevicePropertyComposition), operation: "读取聚合设备配置")
         let active = try readActiveOutputUIDs(
             readActiveIDs: { try HAL.ids(selected, HAL.address(kAudioAggregateDevicePropertyActiveSubDeviceList)) },
             readUID: { try HAL.string($0, kAudioDevicePropertyDeviceUID) }

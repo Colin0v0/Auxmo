@@ -15,6 +15,18 @@ struct HeadphoneControllerGroupTests {
         group.shutdown()
     }
 
+    @Test func repeatedUnsupportedBluetoothPollingReusesSingleProbeController() {
+        let fixture = GroupHardwareFixture()
+        let group = HeadphoneControllerGroup(makeController: fixture.makeController)
+        let speaker = AudioOutput(id: 70, uid: "speaker", name: "Bluetooth Speaker", transport: kAudioDeviceTransportTypeBluetooth)
+        for _ in 0..<10 {
+            group.updateOutputs([speaker])
+        }
+        #expect(group.entries.isEmpty)
+        #expect(fixture.createdCount == 1)
+        group.shutdown()
+    }
+
     @Test func routeTransitionKeepsVerifiedIdleControllersWithoutAllowingCommands() throws {
         let fixture = GroupHardwareFixture()
         let group = HeadphoneControllerGroup(makeController: fixture.makeController)

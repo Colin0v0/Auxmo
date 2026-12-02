@@ -334,7 +334,7 @@ extension AppModel {
                 captureAccess: audioCaptureAccess.diagnosticDescription
             ),
             routing: diagnosticRouting(outputRouting),
-            engine: audioEngine.diagnosticSnapshot,
+            engine: sessionCoordinator.diagnosticSnapshot,
             applications: applicationStates,
             storedApplicationRoutes: storedRoutes,
             errors: DiagnosticErrorState(

@@ -18,6 +18,7 @@ final class RoutingTestHardware {
     var failDestroy = false
     var failSnapshotAfterDestroyError = false
     var failSnapshotAfterNextSelection = false
+    var afterSelection: ((AudioDeviceID) -> Void)?
     var afterDestroy: ((AudioDeviceID) -> Void)?
     var failSnapshot = false
     var snapshotError: Error?
@@ -25,6 +26,7 @@ final class RoutingTestHardware {
     var snapshotReads = 0
     var keepAfterDestroy = false
     var offline: Set<AudioDeviceID> = []
+    var worn: [AudioDeviceID: Bool] = [:]
     var inactive: Set<String> = []
     var activePlayback: [AudioDeviceID] = []
     var compositions: [AudioDeviceID: [String: Any]] = [:]
@@ -77,7 +79,7 @@ final class RoutingTestHardware {
             }
             return self.snapshot
         }, selectedSystemOutputID: { self.systemSelected },
-            activePlaybackDeviceIDs: { self.activePlayback }, sampleRate: { _ in 48_000 },
+            activePlaybackDeviceIDs: { self.activePlayback }, isWorn: { self.worn[$0] }, sampleRate: { _ in 48_000 },
             isAlive: { !self.offline.contains($0) }, configuration: { id in
                 guard let composition = self.compositions[id],
                       let members = composition[kAudioAggregateDeviceSubDeviceListKey] as? [[String: Any]] else {
@@ -99,6 +101,7 @@ final class RoutingTestHardware {
                 self.pendingSelection = id
                 if !self.deferSelection { self.selected = id }
                 if !self.deferSelection && !self.deferSystemSelection { self.systemSelected = id }
+                self.afterSelection?(id)
             }, destroy: { id in
                 if self.failDestroy {
                     if self.failSnapshotAfterDestroyError { self.failSnapshot = true }

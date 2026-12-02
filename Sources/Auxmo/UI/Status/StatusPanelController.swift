@@ -443,6 +443,7 @@ extension StatusPanelController: NSWindowDelegate {
     func windowDidDeminiaturize(_ notification: Notification) {
         if notification.object as? NSWindow === mainWindow {
             model.setMeteringVisible(true, for: .controlWindow)
+            model.setApplicationMetersSelected(dashboardSelection.page.displaysApplications, for: .controlWindow)
             model.setInputControlsVisible(dashboardSelection.page == .microphone, for: .controlWindow)
         }
     }

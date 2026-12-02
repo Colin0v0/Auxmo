@@ -38,7 +38,7 @@ enum ListeningStatisticsPeriod: CaseIterable, Identifiable {
         }
     }
 
-    func days(endingAt date: Date, calendar: Calendar, firstRecord: Date? = nil, customRange: ClosedRange<Date>? = nil) -> [Date] {
+    func days(endingAt date: Date, calendar: Calendar, customRange: ClosedRange<Date>? = nil) -> [Date] {
         let today = calendar.startOfDay(for: date)
         let start: Date
         let end: Date
@@ -79,12 +79,12 @@ enum ListeningStatisticsPeriod: CaseIterable, Identifiable {
     }
 
     /// 刻度按自然日中心排列；夏令时日期使用真实的日长度。
-    func dayCenter(_ date: Date, calendar: Calendar) -> Date {
+    static func dayCenter(_ date: Date, calendar: Calendar) -> Date {
         let interval = calendar.dateInterval(of: .day, for: date)!
         return interval.start.addingTimeInterval(interval.duration / 2)
     }
 
-    func axisDates(for days: [Date], calendar: Calendar) -> [Date] {
+    static func axisDates(for days: [Date], calendar: Calendar) -> [Date] {
         stride(from: 0, to: days.count, by: max(1, (days.count + 6) / 7)).map {
             dayCenter(days[$0], calendar: calendar)
         }
@@ -106,8 +106,11 @@ struct ListeningDateRange {
         until = calendar.date(byAdding: .day, value: 1, to: self.end)!
     }
 
+    func dayCount(calendar: Calendar) -> Int {
+        calendar.dateComponents([.day], from: start, to: end).day! + 1
+    }
+
     func days(calendar: Calendar) -> [Date] {
-        let count = calendar.dateComponents([.day], from: start, to: end).day! + 1
-        return (0..<count).map { calendar.date(byAdding: .day, value: $0, to: start)! }
+        (0..<dayCount(calendar: calendar)).map { calendar.date(byAdding: .day, value: $0, to: start)! }
     }
 }

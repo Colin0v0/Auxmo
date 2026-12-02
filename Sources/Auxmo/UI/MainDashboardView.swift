@@ -39,7 +39,7 @@ struct MainDashboardView: View {
     @ObservedObject private var updates = AuxmoUpdateChecker.shared
     @StateObject private var sidebarHover = DashboardHover()
     @StateObject private var sidebarToggleHover = PanelRowHoverState()
-    @StateObject private var statisticsPresentation = ListeningStatisticsPresentation()
+    @StatisticsViewState private var statisticsPresentation = ListeningStatisticsPresentation()
     @StateObject private var statisticsBreadcrumbHover = PanelRowHoverState()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
