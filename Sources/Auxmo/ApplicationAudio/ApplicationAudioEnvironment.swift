@@ -8,6 +8,8 @@ struct ApplicationAudioEnvironment {
     var readApplications: (Set<String>) throws -> (rows: [ApplicationAudioRow], processCount: Int)
     var hasMixerConflict: () -> Bool
     var makeSession: (AudioProcessGroup, AudioOutput, ApplicationPlaybackRoute?, ApplicationAudioMode) -> any ApplicationAudioSession
+    /// 面板隐藏时用于确认真实声音的独立只读探针；生产环境与前台会话共用引擎注册表。
+    var makeActivitySession: ((AudioProcessGroup, AudioOutput, ApplicationPlaybackRoute) -> any ApplicationAudioSession)? = nil
     var now: () -> Date
     /// 生产环境注入 `ProcessInfo.processInfo.systemUptime` 单调时钟，避免系统时间回拨拖延或跳过切换超时。
     var monotonicNow: (() -> TimeInterval)? = nil
@@ -23,6 +25,8 @@ struct ApplicationAudioEnvironment {
                 .filter { !$0.isTerminated }.compactMap(\.bundleIdentifier))
         }, makeSession: { group, output, route, mode in
             engine.makeSession(group: group, output: output, playbackRoute: route, mode: mode)
+        }, makeActivitySession: { group, output, route in
+            engine.makeSession(group: group, output: output, playbackRoute: route, mode: .metering)
         }, now: Date.init, monotonicNow: { ProcessInfo.processInfo.systemUptime },
            captureAccess: SystemAudioCaptureAccess.current)
     }

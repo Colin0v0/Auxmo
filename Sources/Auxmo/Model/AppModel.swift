@@ -43,6 +43,8 @@ final class AppModel: ObservableObject {
         didSet { recordDiagnosticChange("process", old: oldValue, new: processError) }
     }
     @Published private(set) var mixStates: [String: ApplicationMixState] = [:]
+    /// 保留每个应用最近一次真实峰值，列表与统计共用同一份可听活动事实。
+    private var applicationActivityStates: [String: ApplicationAudioActivityState] = [:]
     var sessions: [String: any ApplicationAudioSession] { sessionCoordinator.sessions }
     // 配置所有权交给独立对象；AppModel 只协调已知配置与真实音频会话。
     let routes: StoredConfiguration<[String: AppAudioRoute]>
@@ -106,6 +108,8 @@ final class AppModel: ObservableObject {
     private let safetyMute = GlobalSafetyMuteController()
     let deviceMuteConfirmations = DeviceMuteConfirmationController()
     private let metering = ApplicationMeterController()
+    /// 面板隐藏时仍需要确认应用是否真的发声；探针与前台协调器会话互斥。
+    private let activityMonitor: ApplicationAudioActivityMonitor?
     /// 本机音频统计只记录已确认的活跃应用与输出设备，数据保存在用户本地。
     let listeningStatistics = ListeningStatisticsStore()
     private var metersVisible: Bool { metering.visible }
@@ -196,6 +200,11 @@ final class AppModel: ObservableObject {
         else if startsMonitoring { environment = .live(engine: engine) }
         else { environment = nil }
         self.applicationEnvironment = environment
+        if let makeActivitySession = environment?.makeActivitySession {
+            self.activityMonitor = ApplicationAudioActivityMonitor(makeSession: makeActivitySession)
+        } else {
+            self.activityMonitor = nil
+        }
         let monotonicClock: (() -> TimeInterval)? = environment?.monotonicNow
             ?? (environment == nil ? { ProcessInfo.processInfo.systemUptime } : nil)
         let router = OutputRoutingController(hardware: outputHardware, monotonicNow: monotonicClock)
@@ -311,6 +320,9 @@ final class AppModel: ObservableObject {
         // 休眠前先闭合当前统计采样窗口再落盘，防止短休眠（<120s）时长被误计入聆听时长。
         listeningStatistics.record(at: routingNow, observations: [])
         listeningStatistics.persist()
+        // 休眠会中断音频回调；清醒后必须重新观察真实峰值，不能沿用休眠前的活动窗口。
+        applicationActivityStates.removeAll()
+        activityMonitor?.shutdown()
         routing.suspendForSystemSleep()
         headphones.suspend()
         pauseManagedApplicationsForSleep()
@@ -467,6 +479,7 @@ final class AppModel: ObservableObject {
         metersVisible
             || shouldRefreshInputs
             || !sessions.isEmpty
+            || activityMonitor?.hasSessions == true
             || !playingApplications.isEmpty
             || globalSafetyMuteEnabled
             || processError != nil
@@ -487,6 +500,7 @@ final class AppModel: ObservableObject {
             if registeredProcessCount != observation.processCount { registeredProcessCount = observation.processCount }
             let nextApplications = observation.rows
             if applications != nextApplications { applications = nextApplications }
+            consumeApplicationActivityPeaks()
             updateApplicationList(from: nextApplications)
             prepareLevelSources(for: playingApplications)
             if processError != nil { processError = nil }
@@ -524,6 +538,8 @@ final class AppModel: ObservableObject {
     }
 
     private func recordListeningStatisticsFromEngine() {
+        // 统计前先消费最新峰值，后台面板不可见时也能基于真实声音而非空输出流累计。
+        consumeApplicationActivityPeaks()
         guard let snapshot = audio, !outputRouting.phase.isBusy, outputRouting.phase != .failed,
               snapshot.outputs.contains(where: { $0.id == snapshot.selectedID }) else {
             // 未确认系统输出时结束本次采样，不能把等待时间算到下次恢复后的设备。
@@ -532,7 +548,8 @@ final class AppModel: ObservableObject {
         }
         let unavailable = Set(outputRouting.unavailableMemberUIDs)
         let activeOutputs = snapshot.outputs.filter { !$0.isAggregate && !unavailable.contains($0.uid) }
-        let observations = applications.filter(\.isRunningOutput).map { app in
+        let observations = applications.compactMap { app -> ListeningPlaybackObservation? in
+            guard isConfirmedAudibleApplication(app, at: routingMonotonicNow) else { return nil }
             let outputs: [AudioOutput]
             if let session = sessions[app.id], session.mode == .mixing {
                 if session.isActive && !session.isSuspendedForOutputChange {
@@ -558,6 +575,7 @@ final class AppModel: ObservableObject {
         if audioCaptureAccess != access { audioCaptureAccess = access }
         if !access.allowsApplicationAudio {
             for key in Array(sessions.keys) where cleanupErrors[key] == nil { stop(key) }
+            activityMonitor?.shutdown()
             metering.clearAll()
             if globalSafetyMuteEnabled {
                 globalSafetyMuteEnabled = false
@@ -684,6 +702,7 @@ final class AppModel: ObservableObject {
         if observesHeadphones { headphones.outputUnavailable() }
         // 快照暂时不可信只撤销旧路由的使用资格，不销毁正在静音的 tap；先解绑边再清空物理输出表，避免跳过淡出。
         sessionCoordinator.preserveSessionsDuringRoutingObservation(isBusy: false)
+        activityMonitor?.retire(activityMonitor?.sessionIDs ?? [])
         sessionCoordinator.observePhysicalOutputs([])
         refreshAudioGraphPlan()
     }
@@ -745,7 +764,8 @@ final class AppModel: ObservableObject {
 
     /// 只稳定列表展示，不改变实时目录中的播放标记和进程对象，不能让旧流获得写入资格。
     private func updateApplicationList(from rows: [ApplicationAudioRow]) {
-        let active = ApplicationCatalog.playingRows(from: rows)
+        let now = routingMonotonicNow
+        let active = rows.filter { isVisibleApplication($0, at: now) }
         let activeIDs = Set(active.map(\.id))
         let current = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
         let settling = outputRouting.phase.isBusy
@@ -764,6 +784,149 @@ final class AppModel: ObservableObject {
         let retainedIDs = Set(next.map(\.id))
         next.append(contentsOf: active.filter { !retainedIDs.contains($0.id) })
         if playingApplications != next { playingApplications = next }
+    }
+
+    /// 用户已接管的应用必须始终可见；未接管应用只有在首轮宽限期或最近真实峰值有效时才可见。
+    private func isVisibleApplication(_ app: ApplicationAudioRow, at time: TimeInterval) -> Bool {
+        guard app.isRunningOutput else { return false }
+        if mixStates[app.id]?.managed == true || globalSafetyMuteEnabled { return true }
+        // 首轮宽限期只稳定列表，不能被统计或诊断误当成真实声音。
+        return applicationActivityStates[app.id]?.isAudible(at: time) == true
+    }
+
+    /// 统计与诊断只接受真实峰值；已接管但完全静音的应用仍保留在界面中，却不累计聆听时长。
+    func isConfirmedAudibleApplication(_ app: ApplicationAudioRow, at time: TimeInterval) -> Bool {
+        guard app.isRunningOutput else { return false }
+        return applicationActivityStates[app.id]?.hasRecentSignal(at: time) == true
+    }
+
+    func isConfirmedAudibleApplication(_ app: ApplicationAudioRow) -> Bool {
+        isConfirmedAudibleApplication(app, at: routingMonotonicNow)
+    }
+
+    /// 读取当前会话累计峰值并推进应用活动状态；没有会话的应用仍会建立首个输出流基线。
+    private func consumeApplicationActivityPeaks() {
+        var peaks: [String: Float] = [:]
+        if let activityMonitor {
+            peaks.merge(activityMonitor.consumePeaks(), uniquingKeysWith: max)
+        }
+        for (id, session) in sessions {
+            if let peak = session.consumePeak() { peaks[id] = peak }
+        }
+        updateApplicationActivityStates(rows: applications, peaks: peaks)
+    }
+
+    private func updateApplicationActivityStates(rows: [ApplicationAudioRow], peaks: [String: Float]) {
+        let now = routingMonotonicNow
+        let currentIDs = Set(rows.map(\.id))
+        var next = applicationActivityStates.filter { currentIDs.contains($0.key) }
+        for row in rows {
+            var state = next[row.id] ?? ApplicationAudioActivityState()
+            state.observe(isRunningOutput: row.isRunningOutput, peak: peaks[row.id], at: now)
+            if state.runningSince == nil {
+                next.removeValue(forKey: row.id)
+            } else {
+                next[row.id] = state
+            }
+        }
+        applicationActivityStates = next
+    }
+
+    /// 面板可见时由 30Hz 电平刷新提交峰值；状态从不活动切换为活动时立即补回应用行。
+    private func observeApplicationAudioActivity(id: String, peak: Float) {
+        guard let row = applications.first(where: { $0.id == id }) else { return }
+        let now = routingMonotonicNow
+        let wasVisible = isVisibleApplication(row, at: now)
+        var state = applicationActivityStates[id] ?? ApplicationAudioActivityState()
+        state.observe(isRunningOutput: row.isRunningOutput, peak: peak, at: now)
+        if state.runningSince == nil {
+            applicationActivityStates.removeValue(forKey: id)
+        } else {
+            applicationActivityStates[id] = state
+        }
+        if !wasVisible, isVisibleApplication(row, at: now) {
+            updateApplicationList(from: applications)
+        }
+    }
+
+    /// 协调器即将接管的 ID 必须先释放后台探针，避免同一进程出现两个 Process Tap。
+    private func prepareActivityMonitorForCoordinator(in world: AudioEngineWorld) {
+        guard let activityMonitor else { return }
+        activityMonitor.retire(coordinatorOwnedApplicationIDs(in: world))
+    }
+
+    /// 协调器完成释放后，只为面板隐藏且仍未接管的真实输出流建立后台探针。
+    private func synchronizeActivityMonitor(in world: AudioEngineWorld) {
+        guard let activityMonitor else { return }
+        guard world.captureAccess.allowsApplicationAudio,
+              world.audioSnapshot != nil,
+              !world.routingBusy,
+              !world.routingFailed,
+              world.processReadError == nil,
+              world.confirmedRoute != nil,
+              let output = world.confirmedRoute?.output,
+              let route = activityProbeRoute() else {
+            activityMonitor.retire(activityMonitor.sessionIDs)
+            return
+        }
+        let ownedIDs = coordinatorOwnedApplicationIDs(in: world)
+        var candidates: Set<String> = []
+        for app in world.applications {
+            guard app.isRunningOutput,
+                  let group = app.group,
+                  !group.objectIDs.isEmpty,
+                  !ownedIDs.contains(app.id),
+                  !world.metersVisible,
+                  !world.globalSafetyMute else { continue }
+            candidates.insert(app.id)
+        }
+        activityMonitor.synchronize(rows: world.applications,
+                                    candidateIDs: candidates,
+                                    output: output,
+                                    route: route,
+                                    at: routingMonotonicNow)
+    }
+
+    private func coordinatorOwnedApplicationIDs(in world: AudioEngineWorld) -> Set<String> {
+        var owned = Set(sessionCoordinator.sessions.keys)
+        for app in world.applications {
+            let state = world.mixStates[app.id] ?? ApplicationMixState()
+            let requiresRouting = effectiveApplicationAudioRoute(for: app.id).isCustom
+            let requiresEffects = effectiveApplicationAudioEffect(for: app.id) != nil
+            let mode = ApplicationAudioIntent.mode(
+                state: state,
+                isPlaying: app.isRunningOutput,
+                meterVisible: world.metersVisible,
+                requiresRouting: requiresRouting,
+                requiresEffects: requiresEffects,
+                requiresSafetyMute: world.globalSafetyMute && app.isRunningOutput
+            )
+            if mode != nil || state.managed {
+                owned.insert(app.id)
+            }
+        }
+        return owned
+    }
+
+    /// 后台探针只读取真实输出上的进程混音；第三方聚合没有可验证的捕获源，因此不创建探针。
+    private func activityProbeRoute() -> ApplicationPlaybackRoute? {
+        guard let confirmed = outputRouting.confirmed else { return nil }
+        do {
+            if confirmed.output.isAuxmoMultiOutput, let multi = confirmed.aggregate {
+                return try ApplicationPlaybackRoute(
+                    output: confirmed.output,
+                    playbackOutputs: multi.outputs,
+                    groupOutputs: multi.outputs,
+                    mainOutputUID: multi.mainOutputUID
+                )
+            }
+            guard !confirmed.output.isAggregate else { return nil }
+            return .single(confirmed.output)
+        } catch {
+            diagnosticEventLog.record(category: "applicationActivity",
+                                      message: "probe route unavailable: \(error.localizedDescription)")
+            return nil
+        }
     }
 
     func levelSource(for applicationID: String) -> ApplicationLevelSource { metering.source(for: applicationID) }
@@ -816,6 +979,7 @@ final class AppModel: ObservableObject {
             }
         }
         sessionCoordinator.preserveSessionsDuringRoutingObservation(isBusy: false)
+        activityMonitor?.retire(activityMonitor?.sessionIDs ?? [])
     }
 
     /// 必须同时读回进程与确认路由；只清掉当前会话自己的只读故障，不重建 tap。
@@ -838,6 +1002,7 @@ final class AppModel: ObservableObject {
         }
         // 暂停不等于释放：mixing tap 必须保留，等待明确的错误恢复路径处理。
         sessionCoordinator.preserveSessionsDuringRoutingObservation(isBusy: false)
+        activityMonitor?.retire(activityMonitor?.sessionIDs ?? [])
     }
 
     /// 睡眠是系统生命周期事件，不是应用处理失败；保留静音 tap 并单独记录可恢复状态。
@@ -962,6 +1127,9 @@ final class AppModel: ObservableObject {
     private func reconcileAudio(only id: String? = nil) {
         guard !isShutdown, !isShuttingDown, !isSystemSleeping, applicationEnvironment != nil else { return }
         let world = audioEngineWorld()
+        // 先吸收探针最后一次峰值；即使马上切换到前台会话，也不能丢掉刚才已经确认的声音。
+        consumeApplicationActivityPeaks()
+        prepareActivityMonitorForCoordinator(in: world)
         sessionCoordinator.reconcile(world, only: id)
         refreshGlobalSafetyMuteCoverage()
         // 执行产生的错误或模式变化作为新事实；不从诊断解释倒推要执行的动作。
@@ -970,6 +1138,7 @@ final class AppModel: ObservableObject {
             sessionCoordinator.publishPlan(audioEngineWorld())
         }
         publishAudioGraphPlan()
+        synchronizeActivityMonitor(in: world)
         updateRouteConfirmationActivity()
     }
 
@@ -1025,7 +1194,9 @@ final class AppModel: ObservableObject {
         refreshAudioCaptureAccess()
         metering.updateActivity(sessions: sessions) { [weak self] in
             guard let self, !self.isShutdown, !self.isShuttingDown, !self.isSystemSleeping else { return }
-            self.metering.refresh(rows: self.playingApplications, sessions: self.sessions)
+            self.metering.refresh(rows: self.applications, sessions: self.sessions) { id, peak in
+                self.observeApplicationAudioActivity(id: id, peak: peak)
+            }
         }
         let awaitingPendingSnapshot = pendingAudioSnapshotDeadline.map { routingMonotonicNow < $0 } == true
         guard !awaitingPendingSnapshot, !routing.hasPendingObservation else { return }
@@ -1375,6 +1546,7 @@ final class AppModel: ObservableObject {
         safetyMute.stopRefresh()
         deviceMuteConfirmations.cancelAll()
         metering.shutdown()
+        activityMonitor?.shutdown()
         removeOutputRouteListener()
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
