@@ -192,6 +192,7 @@ struct DiagnosticApplicationState: Codable, Equatable {
     let bundleID: String
     let name: String?
     let isPlaying: Bool
+    let isOutputActive: Bool
     let processIDs: [Int32]
     let audioObjectIDs: [UInt32]
     let mix: DiagnosticMixState?
@@ -400,7 +401,8 @@ extension AppModel {
             id: app.id,
             bundleID: app.bundleID,
             name: app.name,
-            isPlaying: app.isRunningOutput,
+            isPlaying: isConfirmedAudibleApplication(app),
+            isOutputActive: app.isRunningOutput,
             processIDs: app.group?.processIDs ?? [],
             audioObjectIDs: app.group?.objectIDs ?? [],
             mix: mixStates[app.id].map {

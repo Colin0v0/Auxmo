@@ -65,6 +65,34 @@ struct AudioLevelMeterTests {
         #expect(ApplicationAudioIntent.mode(state: state, isPlaying: true, meterVisible: true) == .metering)
     }
 
+    @Test func silentOutputStreamLeavesStartupGraceWithoutBecomingPlayback() {
+        var activity = ApplicationAudioActivityState()
+        activity.observe(isRunningOutput: true, peak: 0, at: 100)
+        #expect(activity.isAudible(at: 104))
+        #expect(!activity.isAudible(at: 106))
+        #expect(!activity.hasRecentSignal(at: 100))
+    }
+
+    @Test func realSignalKeepsPlaybackAliveAcrossAShortSilentGap() {
+        var activity = ApplicationAudioActivityState()
+        activity.observe(isRunningOutput: true, peak: 0.2, at: 100)
+        #expect(activity.isAudible(at: 129))
+        #expect(activity.hasRecentSignal(at: 129))
+        #expect(!activity.isAudible(at: 131))
+        #expect(!activity.hasRecentSignal(at: 131))
+        activity.observe(isRunningOutput: true, peak: 0.02, at: 132)
+        #expect(activity.isAudible(at: 145))
+    }
+
+    @Test func stoppingOutputStreamClearsPriorSignalImmediately() {
+        var activity = ApplicationAudioActivityState()
+        activity.observe(isRunningOutput: true, peak: 0.2, at: 100)
+        activity.observe(isRunningOutput: false, peak: nil, at: 101)
+        #expect(!activity.isAudible(at: 101))
+        #expect(!activity.hasRecentSignal(at: 101))
+        #expect(activity.lastSignalAt == nil)
+    }
+
     @Test func meteringDoesNotRewriteSourceOrReplayItsSignal() {
         let result = render(sample: 0.8, gain: 0.2, mode: .metering)
         #expect(result.source == 0.8)

@@ -51,12 +51,15 @@ final class ApplicationMeterController {
         } else { shutdown() }
     }
 
-    func refresh(rows: [ApplicationAudioRow], sessions: [String: any ApplicationAudioSession]) {
+    func refresh(rows: [ApplicationAudioRow], sessions: [String: any ApplicationAudioSession],
+                 didConsumePeak: (String, Float) -> Void) {
         guard visible else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let ids = Set(rows.map(\.id))
         for app in rows {
             guard let peak = sessions[app.id]?.consumePeak() else { clear(app.id); continue }
+            // 同一份峰值同时驱动电平表与播放活动确认，避免两条观察链得到不同结论。
+            didConsumePeak(app.id, peak)
             if peak > 0, observedSignals.insert(app.id).inserted {
                 Self.log.notice("Received real audio signal for \(app.id, privacy: .public)")
             }

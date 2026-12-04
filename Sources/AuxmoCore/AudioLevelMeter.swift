@@ -53,6 +53,7 @@ public enum ApplicationAudioIntent {
         guard state.failure == nil else { return nil }
         // 音效、路由与全局静音都需要真实 mixing；前两者在短暂停流时保留同一处理链。
         if state.managed || requiresRouting || requiresEffects || requiresSafetyMute { return .mixing }
+        // 面板可见时由协调器建立只读计量；面板隐藏时由独立后台探针确认真实峰值。
         return isPlaying && meterVisible ? .metering : nil
     }
 }

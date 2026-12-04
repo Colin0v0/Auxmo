@@ -1467,6 +1467,80 @@ struct OutputRoutingIntegrationTests {
         #expect(model.shutdown())
     }
 
+    @Test func silentFeishuStyleOutputStreamIsNotReportedAsPlayback() {
+        let hardware = RoutingTestHardware()
+        let audio = SessionFixture()
+        audio.activityPeak = 0
+        let model = AppModel(outputHardware: hardware.hardware, startsMonitoring: false,
+                             applicationAudio: audio.environment)
+        #expect(model.playingApplications.map(\.id) == [audio.row.id])
+
+        // 飞书会保留长期输出流，但持续静音；首轮宽限期后必须从播放列表消失。
+        audio.now = audio.now.addingTimeInterval(6)
+        model.refresh()
+
+        #expect(model.playingApplications.isEmpty)
+        #expect(model.applications.first?.isRunningOutput == true)
+        #expect(audio.activitySessions.last?.isActive == true)
+        let diagnostic = model.makeDiagnosticReport().applications.first { $0.id == audio.row.id }
+        #expect(diagnostic?.isOutputActive == true)
+        #expect(diagnostic?.isPlaying == false)
+        #expect(model.shutdown())
+    }
+
+    @Test func realBackgroundPeakKeepsUnmanagedPlaybackVisibleForHours() {
+        let hardware = RoutingTestHardware()
+        let audio = SessionFixture()
+        audio.activityPeak = 0.2
+        let model = AppModel(outputHardware: hardware.hardware, startsMonitoring: false,
+                             applicationAudio: audio.environment)
+
+        audio.now = audio.now.addingTimeInterval(60 * 60)
+        model.refresh()
+
+        #expect(model.playingApplications.map(\.id) == [audio.row.id])
+        #expect(model.makeDiagnosticReport().applications.first { $0.id == audio.row.id }?.isPlaying == true)
+        #expect(model.shutdown())
+    }
+
+    @Test func backgroundProbeAndForegroundMeterNeverOverlap() {
+        let hardware = RoutingTestHardware()
+        let audio = SessionFixture()
+        let model = AppModel(outputHardware: hardware.hardware, startsMonitoring: false,
+                             applicationAudio: audio.environment)
+        let probe = audio.activitySessions.last
+        #expect(probe?.isActive == true)
+        #expect(model.sessions.isEmpty)
+
+        model.setMeteringVisible(true, for: .popover)
+        #expect(probe?.isReleased == true)
+        #expect(audio.sessions.last?.mode == .metering)
+        #expect(model.sessions[audio.row.id]?.mode == .metering)
+
+        model.setMeteringVisible(false, for: .popover)
+        #expect(model.sessions.isEmpty)
+        #expect(audio.activitySessions.count == 2)
+        #expect(audio.activitySessions.last?.isActive == true)
+        #expect(model.shutdown())
+    }
+
+    @Test func enablingGainManagementRetiresBackgroundProbeBeforeMixingStarts() throws {
+        let hardware = RoutingTestHardware()
+        let audio = SessionFixture()
+        let model = AppModel(outputHardware: hardware.hardware, startsMonitoring: false,
+                             applicationAudio: audio.environment)
+        let probe = try #require(audio.activitySessions.last)
+        #expect(probe.isActive)
+        #expect(model.sessions.isEmpty)
+
+        model.setApplicationGain(0.4, for: audio.row.id)
+
+        #expect(probe.isReleased)
+        #expect(model.sessions[audio.row.id]?.mode == .mixing)
+        #expect(audio.sessions.last?.mode == .mixing)
+        #expect(model.shutdown())
+    }
+
     private func applicationRow(bundleID: String, name: String, objectID: AudioObjectID) -> ApplicationAudioRow {
         let id = "bundle:\(bundleID)"
         let group = AudioProcessGroup(id: id, bundleID: bundleID,
@@ -1491,6 +1565,9 @@ final class SessionFixture {
     var readError: Error?
     var now = Date(timeIntervalSince1970: 1_000)
     var sessions: [MemoryAudioSession] = []
+    /// 后台活动探针独立记账，避免改变既有“前台协调器会话数量”断言。
+    var activitySessions: [MemoryAudioSession] = []
+    var activityPeak: Float? = 0.2
     var row: ApplicationAudioRow {
         let records = objectIDs.enumerated().map { index, object in
             AudioProcessRecord(objectID: object, processID: 12 + Int32(index),
@@ -1512,6 +1589,11 @@ final class SessionFixture {
                 session.healthFailure = { self.healthError }
                 session.suspendsOnStartFailure = self.suspendsOnStartFailure
                 self.sessions.append(session)
+                return session
+            }, makeActivitySession: { group, output, route in
+                let session = MemoryAudioSession(group: group, output: output, route: route, mode: .metering)
+                session.peakProvider = { self.activityPeak }
+                self.activitySessions.append(session)
                 return session
             }, now: { self.now }, captureAccess: { self.captureAccess })
     }
@@ -1601,5 +1683,6 @@ final class MemoryAudioSession: ApplicationAudioSession {
     }
     /// 仅由电平生命周期测试显式注入合成峰值，普通会话保持未读取状态。
     var peak: Float?
-    func consumePeak() -> Float? { peak }
+    var peakProvider: (() -> Float?)?
+    func consumePeak() -> Float? { peakProvider?() ?? peak }
 }
