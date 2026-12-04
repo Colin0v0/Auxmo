@@ -25,12 +25,18 @@ enum RunningApplications {
         }
     }
 
-    static func rows(records: [AudioProcessRecord], retainedIDs: Set<String> = [], inventory: ProcessInventory? = nil) -> [ApplicationAudioRow] {
-        let facts: ProcessInventory
-        if let inventory { facts = inventory }
-        else { facts = ProcessInventory.capture(processIDs: records.map(\.processID)) }
-        return ApplicationCatalog.rows(applications: applications(), records: records,
-                                       executableURLs: facts.executableURLs, retainedIDs: retainedIDs,
-                                       parentPIDs: facts.parentPIDs, processNames: facts.names)
+    static func rows(records: [AudioProcessRecord], retainedIDs: Set<String> = []) -> [ApplicationAudioRow] {
+        let apps = applications()
+        // WebKit XPC 的父进程是 launchd，必须同时采集真实宿主的 PID 才能取得相同 coalition。
+        let facts = ProcessInventory.capture(processIDs: records.map(\.processID) + apps.map(\.processID))
+        return rows(records: records, applications: apps, retainedIDs: retainedIDs, inventory: facts)
+    }
+
+    static func rows(records: [AudioProcessRecord], applications: [RunningApplicationInfo],
+                     retainedIDs: Set<String>, inventory: ProcessInventory) -> [ApplicationAudioRow] {
+        ApplicationCatalog.rows(applications: applications, records: records,
+                                executableURLs: inventory.executableURLs, retainedIDs: retainedIDs,
+                                parentPIDs: inventory.parentPIDs, processNames: inventory.names,
+                                coalitionIDs: inventory.coalitionIDs)
     }
 }

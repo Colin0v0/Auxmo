@@ -129,6 +129,8 @@ final class ListeningStatisticsStore: ObservableObject {
     private static let legacyKey = "com.colin0v0.auxmo.listeningStatistics.legacy.v2"
     private var legacyBuckets: [ListeningStatisticsBucket] = []
     private static let migrationKey = "com.colin0v0.auxmo.listeningStatistics.migrationDate.v2"
+    private static let applicationAttributionMigrationKey =
+        "com.colin0v0.auxmo.listeningStatistics.applicationAttributionMigration.v3"
     private var intervals: [Interval] = []
     private var migrationDate: Date
     private let defaults: UserDefaults
@@ -163,6 +165,7 @@ final class ListeningStatisticsStore: ObservableObject {
             // 损坏记录不触发应用启动崩溃，同时标记只读错误并阻止后台写盘覆盖损坏现场。
             readError = "统计记录格式损坏：\(error.localizedDescription)"
         }
+        migrateHistoricalApplicationAttributionIfNeeded()
     }
 
     /// 每次应用状态刷新都调用；每条观察携带该应用实际确认的输出。
@@ -240,10 +243,115 @@ final class ListeningStatisticsStore: ObservableObject {
     }
 
     func applicationSummaries(since: Date? = nil, until: Date? = nil, scope: ListeningStatisticsScope? = nil) -> [ListeningApplicationSummary] {
-        ranking(.application, since: since, until: until, scope: scope).map {
+        // WebKit XPC 的旧记录没有宿主身份，继续保留会伪装成一个独立 App。
+        ranking(.application, since: since, until: until, scope: scope).filter {
+            !AudioProcessRoles.isSystemComponentApplicationID($0.bucket.applicationID)
+        }.map {
             ListeningApplicationSummary(id: $0.bucket.applicationID, name: $0.bucket.applicationName,
                                         seconds: $0.seconds, lastUsed: $0.lastUsed)
         }
+    }
+
+    /// 历史统计只在升级后迁移一次。迁移规则必须可重复执行，避免中途退出后重复累计。
+    private func migrateHistoricalApplicationAttributionIfNeeded() {
+        guard readError == nil,
+              defaults.object(forKey: Self.applicationAttributionMigrationKey) == nil else { return }
+
+        let migratedIntervals = Self.migrateIntervals(intervals)
+        let migratedBuckets = Self.migrateBuckets(buckets)
+        let migratedLegacyBuckets = Self.migrateBuckets(legacyBuckets)
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let intervalData = try encoder.encode(migratedIntervals)
+            let bucketData = try encoder.encode(migratedBuckets)
+            let legacyData = try encoder.encode(migratedLegacyBuckets)
+            // 三类记录全部编码成功后再写入，避免留下部分迁移的数据。
+            defaults.set(intervalData, forKey: Self.intervalsKey)
+            defaults.set(bucketData, forKey: Self.storageKey)
+            defaults.set(legacyData, forKey: Self.legacyKey)
+            intervals = migratedIntervals
+            buckets = migratedBuckets
+            legacyBuckets = migratedLegacyBuckets
+            defaults.set(true, forKey: Self.applicationAttributionMigrationKey)
+        } catch {
+            readError = "历史统计归属迁移失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// Chrome 的辅助进程 bundle 在旧版中足以唯一确定宿主，可以无损归并。
+    /// WebKit GPU 的旧记录没有宿主 ID，禁止根据当前正在运行的进程倒推历史。
+    private static func attributedApplicationID(_ applicationID: String) -> String {
+        switch applicationID {
+        case "unassigned:bundle:com.google.Chrome.helper": return "bundle:com.google.Chrome"
+        default: return applicationID
+        }
+    }
+
+    private static func attributedApplicationName(for applicationID: String,
+                                                  currentName: String) -> String {
+        switch applicationID {
+        case "bundle:com.google.Chrome": return "Google Chrome"
+        default: return currentName
+        }
+    }
+
+    private struct BucketIdentity: Hashable {
+        let start: Date
+        let deviceUID: String
+        let applicationID: String
+    }
+
+    private static func migrateBuckets(_ source: [ListeningStatisticsBucket]) -> [ListeningStatisticsBucket] {
+        var result: [ListeningStatisticsBucket] = []
+        var indexByIdentity: [BucketIdentity: Int] = [:]
+        for bucket in source {
+            let applicationID = attributedApplicationID(bucket.applicationID)
+            let identity = BucketIdentity(start: bucket.start, deviceUID: bucket.deviceUID,
+                                          applicationID: applicationID)
+            if let index = indexByIdentity[identity] {
+                // 同一采样时刻的多个身份迁移到同一宿主时只能保留一份时长，不能相加。
+                result[index].seconds = max(result[index].seconds, bucket.seconds)
+                continue
+            }
+            indexByIdentity[identity] = result.count
+            result.append(ListeningStatisticsBucket(
+                start: bucket.start, deviceUID: bucket.deviceUID, deviceName: bucket.deviceName,
+                deviceKind: bucket.deviceKind, applicationID: applicationID,
+                applicationName: attributedApplicationName(for: applicationID,
+                                                           currentName: bucket.applicationName),
+                seconds: bucket.seconds
+            ))
+        }
+        return result
+    }
+
+    private static func migrateIntervals(_ source: [Interval]) -> [Interval] {
+        var result: [Interval] = []
+        for interval in source {
+            var routes: [String: [String]] = [:]
+            if let sourceRoutes = interval.applicationDevices {
+                for (applicationID, deviceIDs) in sourceRoutes {
+                    let migratedID = attributedApplicationID(applicationID)
+                    routes[migratedID, default: []].append(contentsOf: deviceIDs)
+                }
+            }
+            let migratedRoutes = interval.applicationDevices == nil
+                ? nil
+                : routes.mapValues { Array(Set($0)).sorted() }
+            let applications = Array(Set(interval.applications.map(attributedApplicationID))).sorted()
+            let devices = Array(Set(interval.devices + (migratedRoutes?.values.flatMap { $0 } ?? []))).sorted()
+            let migrated = Interval(start: interval.start, end: interval.end, devices: devices,
+                                    applications: applications, applicationDevices: migratedRoutes)
+            // 若两个完全相同的片段被迁移为同一归属，只保留一次，防止排行重复计时。
+            if let last = result.last, last.start == migrated.start, last.end == migrated.end,
+               last.devices == migrated.devices, last.applications == migrated.applications,
+               last.applicationDevices == migrated.applicationDevices {
+                continue
+            }
+            result.append(migrated)
+        }
+        return result
     }
 
     private enum RankingDimension {
