@@ -48,7 +48,8 @@ public enum ApplicationCatalog {
 
     public static func rows(applications: [RunningApplicationInfo], records: [AudioProcessRecord],
                             executableURLs: [Int32: URL], retainedIDs: Set<String> = [],
-                            parentPIDs: [Int32: Int32] = [:], processNames: [Int32: String] = [:]) -> [ApplicationAudioRow] {
+                            parentPIDs: [Int32: Int32] = [:], processNames: [Int32: String] = [:],
+                            coalitionIDs: [Int32: UInt64] = [:]) -> [ApplicationAudioRow] {
         let apps = Dictionary(grouping: applications) { identity(bundleID: $0.bundleID, pid: $0.processID) }
         var assignments: [String: [AudioProcessRecord]] = [:]
         var unassigned: [AudioProcessRecord] = []
@@ -61,16 +62,19 @@ public enum ApplicationCatalog {
                 guard let parent = parentPIDs[current] else { break }
                 current = parent
             }
+            let recordCoalition = coalitionIDs[record.processID].flatMap { $0 > 1 ? $0 : nil }
             // 证据并列收集，而不是失败后换另一种猜测方式。多重归属有歧义就不合并。
             let owners = apps.filter { _, candidates in
                 candidates.contains { app in
                     let samePID = ancestry.contains(app.processID)
                     let sameBundle = !app.bundleID.isEmpty && app.bundleID == record.bundleID
+                    let sameCoalition = recordCoalition != nil
+                        && coalitionIDs[app.processID].map { $0 > 1 && $0 == recordCoalition } == true
                     let insideBundle: Bool
                     if let executable = executableURLs[record.processID], let bundle = app.bundleURL {
                         insideBundle = executable.standardizedFileURL.path.hasPrefix(bundle.standardizedFileURL.path + "/")
                     } else { insideBundle = false }
-                    return samePID || sameBundle || insideBundle
+                    return samePID || sameBundle || insideBundle || sameCoalition
                 }
             }.keys
             if owners.count == 1, let owner = owners.first {

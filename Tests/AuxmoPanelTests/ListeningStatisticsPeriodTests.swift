@@ -344,6 +344,41 @@ struct ListeningStatisticsPeriodTests {
         #expect(store.sessionDurations() == [90])
     }
 
+    @Test @MainActor func historicalChromeHelperMigratesToChromeExactlyOnce() throws {
+        let domain = "auxmo.statistics.chrome-helper-migration.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        try seedHistory(defaults: defaults, applicationID: "unassigned:bundle:com.google.Chrome.helper",
+                        applicationName: "Google Chrome Helper (Apertif)", start: start, seconds: 75)
+
+        let store = ListeningStatisticsStore(defaults: defaults)
+        #expect(store.totalSeconds() == 75)
+        #expect(store.applicationSummaries().map(\.id) == ["bundle:com.google.Chrome"])
+        #expect(store.applicationSummaries().map(\.seconds) == [75])
+
+        let migratedIntervals = try #require(defaults.data(
+            forKey: "com.colin0v0.auxmo.listeningStatistics.intervals.v2"
+        ))
+        _ = ListeningStatisticsStore(defaults: defaults)
+        #expect(defaults.data(forKey: "com.colin0v0.auxmo.listeningStatistics.intervals.v2")
+                == migratedIntervals)
+    }
+
+    @Test @MainActor func historicalWebKitGPUStaysOutOfAppRankingButKeepsDeviceTime() throws {
+        let domain = "auxmo.statistics.webkit-migration.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        try seedHistory(defaults: defaults, applicationID: "unassigned:bundle:com.apple.WebKit.GPU",
+                        applicationName: "com.apple.WebKit.GPU", start: start, seconds: 90)
+
+        let store = ListeningStatisticsStore(defaults: defaults)
+        #expect(store.totalSeconds() == 90)
+        #expect(store.deviceSummaries().map(\.id) == ["test-output"])
+        #expect(store.applicationSummaries().isEmpty)
+    }
+
     @Test @MainActor func legacyDetailsFilterByDeviceAndApplication() throws {
         let domain = "auxmo.statistics.legacy-detail.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: domain))
@@ -396,5 +431,28 @@ struct ListeningStatisticsPeriodTests {
         ListeningStatisticsBucket(start: date, deviceUID: "test-output", deviceName: "测试耳机",
                                   deviceKind: .headphones, applicationID: "test-app",
                                   applicationName: "测试应用", seconds: seconds)
+    }
+
+    @MainActor private func seedHistory(defaults: UserDefaults, applicationID: String,
+                                        applicationName: String, start: Date, seconds: Double) throws {
+        let records = [ListeningStatisticsBucket(
+            start: start, deviceUID: "test-output", deviceName: "测试耳机",
+            deviceKind: .headphones, applicationID: applicationID,
+            applicationName: applicationName, seconds: seconds
+        )]
+        defaults.set(try JSONEncoder().encode(records),
+                     forKey: "com.colin0v0.auxmo.listeningStatistics.v1")
+        let rawIntervals: [[String: Any]] = [[
+            "start": start.timeIntervalSinceReferenceDate,
+            "end": start.addingTimeInterval(seconds).timeIntervalSinceReferenceDate,
+            "devices": ["test-output"],
+            "applications": [applicationID],
+            "applicationDevices": [applicationID: ["test-output"]]
+        ]]
+        defaults.set(try JSONSerialization.data(withJSONObject: rawIntervals),
+                     forKey: "com.colin0v0.auxmo.listeningStatistics.intervals.v2")
+        // 新格式测试夹具没有额外的旧版备份；显式写入空数组，避免初始化时把同一时间片复制两份。
+        defaults.set(try JSONEncoder().encode([ListeningStatisticsBucket]()),
+                     forKey: "com.colin0v0.auxmo.listeningStatistics.legacy.v2")
     }
 }

@@ -233,10 +233,17 @@ struct AuxmoApp: App {
         if CommandLine.arguments.contains("--diagnose-applications") {
             do {
                 let records = try AudioProcesses.records()
-                let inventory = ProcessInventory.capture(processIDs: records.map(\.processID))
+                let applications = RunningApplications.applications()
+                // 宿主与音频进程必须一起采样；仅从音频 PID 向上查找会漏掉被 launchd 接管的 XPC。
+                let inventory = ProcessInventory.capture(
+                    processIDs: records.map(\.processID) + applications.map(\.processID)
+                )
                 let report = ApplicationDiagnosis(registeredProcessCount: records.count,
                                                   activeOutputProcessCount: records.filter(\.isRunningOutput).count,
-                                                  applications: RunningApplications.rows(records: records, inventory: inventory),
+                                                  applications: RunningApplications.rows(
+                                                    records: records, applications: applications,
+                                                    retainedIDs: [], inventory: inventory
+                                                  ),
                                                   processes: records, processInfo: inventory)
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

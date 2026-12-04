@@ -28,6 +28,54 @@ struct ProcessOwnershipTests {
         #expect(rows[0].group?.objectIDs == [100, 101])
     }
 
+    @Test func webKitXPCIsMergedIntoHostBySharedLaunchdCoalition() {
+        let magpie = RunningApplicationInfo(processID: 10, bundleID: "com.yetone.magpie", name: "magpie",
+                                             bundleURL: URL(fileURLWithPath: "/Applications/magpie.app"))
+        let helper = AudioProcessRecord(objectID: 101, processID: 20,
+                                        bundleID: "com.apple.WebKit.GPU", isRunningOutput: true)
+        let rows = ApplicationCatalog.rows(
+            applications: [magpie], records: [helper], executableURLs: [:],
+            parentPIDs: [20: 1], processNames: [20: "com.apple.WebKit.GPU"],
+            coalitionIDs: [10: 1100, 20: 1100]
+        )
+
+        #expect(rows.count == 1)
+        #expect(rows[0].label == "magpie")
+        #expect(rows[0].group?.objectIDs == [101])
+        #expect(rows[0].isRunningOutput)
+    }
+
+    @Test func launchdCoalitionOneNeverCreatesOwnership() {
+        let helper = AudioProcessRecord(objectID: 101, processID: 20,
+                                        bundleID: "com.apple.WebKit.GPU", isRunningOutput: true)
+        let rows = ApplicationCatalog.rows(
+            applications: [chrome], records: [helper], executableURLs: [:],
+            parentPIDs: [20: 1], processNames: [20: "com.apple.WebKit.GPU"],
+            coalitionIDs: [10: 1, 20: 1]
+        )
+
+        #expect(rows.count == 2)
+        #expect(rows.first { $0.id == "bundle:com.google.Chrome" }?.group == nil)
+        #expect(rows.first { $0.id == "unassigned:bundle:com.apple.WebKit.GPU" }?.group?.objectIDs == [101])
+    }
+
+    @Test func sharedCoalitionWithMultipleApplicationsRemainsAmbiguous() {
+        let first = RunningApplicationInfo(processID: 10, bundleID: "test.first", name: "First",
+                                            bundleURL: URL(fileURLWithPath: "/Applications/First.app"))
+        let second = RunningApplicationInfo(processID: 11, bundleID: "test.second", name: "Second",
+                                             bundleURL: URL(fileURLWithPath: "/Applications/Second.app"))
+        let helper = AudioProcessRecord(objectID: 101, processID: 20,
+                                        bundleID: "com.apple.WebKit.GPU", isRunningOutput: true)
+        let rows = ApplicationCatalog.rows(
+            applications: [first, second], records: [helper], executableURLs: [:],
+            parentPIDs: [20: 1], processNames: [20: "com.apple.WebKit.GPU"],
+            coalitionIDs: [10: 1100, 11: 1100, 20: 1100]
+        )
+
+        #expect(rows.count == 3)
+        #expect(rows.filter { $0.group != nil }.map(\.id) == ["unassigned:bundle:com.apple.WebKit.GPU"])
+    }
+
     @Test func mixersAndTheirHelpersNeverBecomeAudioSources() {
         #expect(AudioProcessRoles.isMixer(bundleID: "com.colin0v0.auxmo.develop"))
         #expect(AudioProcessRoles.isMixer(bundleID: "com.colin0v0.auxmo.app"))
@@ -69,5 +117,6 @@ struct ProcessOwnershipTests {
         #expect(facts.parentPIDs[getpid()] != nil)
         #expect(facts.executableURLs[getpid()] != nil)
         #expect(facts.names[getpid()]?.isEmpty == false)
+        #expect(facts.coalitionIDs[getpid()] != nil)
     }
 }
