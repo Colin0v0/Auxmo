@@ -67,6 +67,8 @@ public final class AudioSessionCoordinator {
     public var outputSwitchTimeout: TimeInterval = 1.0
     public private(set) var sessions: [String: any ApplicationAudioSession] = [:]
     public private(set) var cleanupErrors: [String: String] = [:]
+    /// 只读健康检查独立计时。输出边重新提交不代表失效对象已能读取，不能重置这个期限。
+    private var healthReadDeadline: [String: TimeInterval] = [:]
     private var routeWaitSince: [String: TimeInterval] = [:]
     private var pendingReapplies: [String: OutputRoutingIntent] = [:]
     private var processRecoveries: [String: ProcessRecovery] = [:]
@@ -1000,7 +1002,24 @@ public final class AudioSessionCoordinator {
                 || current.isSuspendedForOutputChange || current.needsOutputRebind(for: route) {
                 try current.switchOutput(to: output, playbackRoute: route)
             }
-            try current.checkHealth(expectingAudio: target.isPlaying)
+            do {
+                try current.checkHealth(expectingAudio: target.isPlaying)
+                healthReadDeadline.removeValue(forKey: id)
+            } catch let error as AudioFailure where current.mode == .mixing
+                && (error.status == HAL.badObjectStatus || error.status == HAL.badDeviceStatus
+                    || error.status == kAudioHardwareUnknownPropertyError) {
+                // 蓝牙重注册时，进程、捕获或输出对象可能在两次读取之间失效。
+                // 立即切断旧播放，保留静音 Tap；下一轮由完整路由计划重新核验目标和会话。
+                let now = monotonicNow()
+                let deadline = healthReadDeadline[id] ?? now + 3
+                guard now < deadline else {
+                    healthReadDeadline.removeValue(forKey: id)
+                    throw error
+                }
+                healthReadDeadline[id] = deadline
+                preserveMixingSession(id, hardCut: true)
+                return
+            }
             resetRouteWait(for: id)
         } catch {
             let failed = recordSessionFailure(error, for: id)
@@ -1095,6 +1114,7 @@ public final class AudioSessionCoordinator {
 
     @discardableResult
     public func stop(_ id: String) -> Bool {
+        healthReadDeadline.removeValue(forKey: id)
         discardProcessRecovery(for: id)
         failedSwitchRetries = failedSwitchRetries.filter { !$0.key.appIDs.contains(id) }
         if activeSwitch?.entries.contains(where: { $0.id == id }) == true {

@@ -399,6 +399,7 @@ enum L10n {
         "退出": "Quit",
         "版本 %@": "Version %@",
         "重试释放": "Retry Release",
+        "静音、暂停或需要处理": "Muted, Paused, or Needs Attention",
         "暂无正在播放的应用": "No Apps Playing Audio",
         "播放音频后，可在这里单独调节音量": "Play audio to adjust each app’s volume here.",
         "音频状态不可用": "Audio status unavailable",

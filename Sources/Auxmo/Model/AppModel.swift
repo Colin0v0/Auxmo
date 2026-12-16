@@ -227,6 +227,13 @@ final class AppModel: ObservableObject {
         }
         sessionCoordinator.onEvent = { [weak self] event in self?.handleSessionEvent(event) }
         routing.isUserSelectingOutput = userIsSelectingOutput ?? SystemOutputPicker.isInUse
+        routing.hasRecentPlaybackSignal = { [weak self] in
+            guard let self, !self.globalSafetyMuteEnabled, self.processError == nil else { return false }
+            let now = self.routingMonotonicNow
+            return self.applications.contains { app in
+                self.isConfirmedAudibleApplication(app, at: now)
+            }
+        }
         routing.beforeAdoptingUnexpectedOutput = { [weak self] output in
             guard let self else { return }
             self.deviceMuteConfirmations.cancel(.init(direction: .output, uid: output.uid))
@@ -501,8 +508,6 @@ final class AppModel: ObservableObject {
             let nextApplications = observation.rows
             if applications != nextApplications { applications = nextApplications }
             consumeApplicationActivityPeaks()
-            updateApplicationList(from: nextApplications)
-            prepareLevelSources(for: playingApplications)
             if processError != nil { processError = nil }
             didReadApplications = true
         } catch {
@@ -534,6 +539,9 @@ final class AppModel: ObservableObject {
         reconcileSessions()
         if didReadApplications {
             recordListeningStatisticsFromEngine()
+            // 协调和统计消费本轮最后一批峰值后再发布，故障和恢复无需等待下次轮询。
+            updateApplicationList(from: applications)
+            prepareLevelSources(for: playingApplications + inactiveControlledApplications)
         }
     }
 
@@ -774,7 +782,9 @@ final class AppModel: ObservableObject {
 
         // 已有行保持相对顺序，新播放的应用追加；切换窗口内的短暂停流不触发行的移除动画。
         var next = playingApplications.compactMap { previous -> ApplicationAudioRow? in
-            guard settling || activeIDs.contains(previous.id) else { return nil }
+            // 切换时只保留短暂停流，已确认的错误应立即移到可操作分区。
+            guard mixStates[previous.id]?.failure == nil, cleanupErrors[previous.id] == nil,
+                  settling || activeIDs.contains(previous.id) else { return nil }
             if let observed = current[previous.id] { return observed }
             // 只保留图标与名称，明确撤销已消失的流，不用旧 group 冒充当前进程。
             return ApplicationAudioRow(id: previous.id, bundleID: previous.bundleID,
@@ -786,17 +796,29 @@ final class AppModel: ObservableObject {
         if playingApplications != next { playingApplications = next }
     }
 
-    /// 用户已接管的应用必须始终可见；未接管应用只有在首轮宽限期或最近真实峰值有效时才可见。
+    /// 播放列表只展示有活动证据的流。保留故障、用户静音和路由等待的操作入口，避免无法恢复。
+    var inactiveControlledApplications: [ApplicationAudioRow] {
+        let playingIDs = Set(playingApplications.map(\.id))
+        return applications.filter { app in
+            guard !playingIDs.contains(app.id), let state = mixStates[app.id] else { return false }
+            if state.failure != nil || cleanupErrors[app.id] != nil { return true }
+            guard app.isRunningOutput else { return false }
+            return (state.managed && (state.muted || state.gain == 0))
+                || globalSafetyMuteEnabled || effectiveApplicationAudioRoute(for: app.id).isWaitingForDevices
+        }
+    }
+
     private func isVisibleApplication(_ app: ApplicationAudioRow, at time: TimeInterval) -> Bool {
         guard app.isRunningOutput else { return false }
-        if mixStates[app.id]?.managed == true || globalSafetyMuteEnabled { return true }
+        guard mixStates[app.id]?.failure == nil, cleanupErrors[app.id] == nil else { return false }
         // 首轮宽限期只稳定列表，不能被统计或诊断误当成真实声音。
         return applicationActivityStates[app.id]?.isAudible(at: time) == true
     }
 
-    /// 统计与诊断只接受真实峰值；已接管但完全静音的应用仍保留在界面中，却不累计聆听时长。
+    /// 统计与诊断只接受真实峰值；首轮宽限期不累计聆听时长。
     func isConfirmedAudibleApplication(_ app: ApplicationAudioRow, at time: TimeInterval) -> Bool {
-        guard app.isRunningOutput else { return false }
+        guard app.isRunningOutput, mixStates[app.id]?.failure == nil,
+              cleanupErrors[app.id] == nil else { return false }
         return applicationActivityStates[app.id]?.hasRecentSignal(at: time) == true
     }
 
