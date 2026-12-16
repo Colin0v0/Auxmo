@@ -33,6 +33,121 @@ struct OutputProtectionRecoveryTests {
         }
     }
 
+    @Test(arguments: [HAL.badObjectStatus, HAL.badDeviceStatus, kAudioHardwareUnknownPropertyError])
+    func transientHealthReadResumesWithoutLosingGain(status: OSStatus) throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.model.setApplicationGain(0.37, for: f.id)
+        let session = try #require(f.audio.sessions.last)
+        f.audio.healthError = AudioFailure("临时读取失败", status: status)
+        f.model.refresh()
+        #expect(session.isSuspendedForOutputChange && !session.isActive)
+        #expect(f.model.mixStates[f.id]?.failure == nil)
+        f.audio.healthError = nil
+        f.audio.now.addTimeInterval(2)
+        f.model.refresh()
+        #expect(session.isActive && session.gain == 0.37 && session.stopCount == 0)
+        #expect(f.model.mixStates[f.id]?.failure == nil)
+    }
+
+    @Test func persistentHealthFailureStaysActionableOutsidePlayingList() throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.model.setApplicationGain(0.4, for: f.id)
+        f.audio.healthError = AudioFailure("持续失效", status: HAL.badObjectStatus)
+        for _ in 0...3 {
+            f.model.refresh()
+            f.audio.now.addTimeInterval(1)
+        }
+        #expect(f.model.mixStates[f.id]?.failure == "持续失效")
+        #expect(f.model.playingApplications.isEmpty)
+        #expect(f.model.inactiveControlledApplications.map(\.id) == [f.id])
+        f.audio.healthError = nil
+        f.model.applyApplication(f.id)
+        f.model.refresh()
+        #expect(f.model.sessions[f.id]?.isActive == true)
+        #expect(f.model.inactiveControlledApplications.isEmpty)
+    }
+
+    @Test func managedSilentStreamReappearsOnSignalAndKeepsMuteControl() throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.model.setApplicationGain(0.4, for: f.id)
+        let session = try #require(f.audio.sessions.last)
+        session.peak = 0
+        f.audio.now.addTimeInterval(60)
+        f.model.refresh()
+        #expect(f.model.playingApplications.isEmpty)
+        #expect(f.model.inactiveControlledApplications.isEmpty)
+        #expect(session.isActive)
+        f.model.toggleApplicationMute(f.id)
+        #expect(f.model.inactiveControlledApplications.map(\.id) == [f.id])
+        f.model.toggleApplicationMute(f.id)
+        session.peak = 0.25
+        f.model.refresh()
+        #expect(f.model.playingApplications.map(\.id) == [f.id])
+        #expect(f.model.inactiveControlledApplications.isEmpty)
+    }
+
+    @Test(arguments: [true, false])
+    func bluetoothReturnDoesNotRestoreSpeakerWithStalePlayback(splitNotification: Bool) throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.model.setApplicationGain(0.4, for: f.id)
+        let headset = f.hardware.outputs.remove(at: 1)
+        f.model.refresh()
+        f.audio.now.addTimeInterval(60)
+        f.hardware.outputs.append(headset)
+        if splitNotification {
+            f.model.refresh()
+            f.audio.now.addTimeInterval(1)
+        }
+        // HAL 和本地会话仍指向旧扬声器，两份旧证据都不能触发外放。
+        f.hardware.activePlayback = [1]
+        f.hardware.selected = 2
+        f.hardware.systemSelected = 2
+        f.model.refresh()
+        #expect(f.hardware.selections.isEmpty)
+        #expect(f.model.outputRouting.confirmed?.output.uid == "headphone")
+        #expect(f.hardware.mutedIDs == [2])
+        #expect(f.model.mixStates[f.id]?.failure == nil)
+    }
+
+    @Test func silentSessionCannotRestoreSpeakerEvenWhenBluetoothHandleIsReused() throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.model.setApplicationGain(0.4, for: f.id)
+        f.audio.now.addTimeInterval(60)
+        f.hardware.activePlayback = [1]
+        f.hardware.selected = 2
+        f.model.refresh()
+        #expect(f.hardware.selections.isEmpty)
+        #expect(f.model.outputRouting.confirmed?.output.uid == "headphone")
+    }
+
+    @Test func lateMuteConfirmationCannotReopenSpeakerAfterBluetoothArrival() throws {
+        let f = try Fixture()
+        defer { f.close() }
+        f.model.setApplicationGain(0.4, for: f.id)
+        let session = try #require(f.audio.sessions.last)
+        session.peak = 0.4
+        f.model.refresh()
+        // 仅耳机换号，扬声器未变；此时确有旧电平，仍不得抢回扬声器。
+        f.hardware.outputs[1] = AudioOutput(id: 12, uid: "headphone", name: "耳机",
+                                           transport: kAudioDeviceTransportTypeBluetooth)
+        f.hardware.deferMute = true
+        f.hardware.activePlayback = [1]
+        f.hardware.selected = 12
+        f.model.refresh()
+        #expect(f.model.outputRouting.phase == .awaitingHAL)
+        f.audio.now.addTimeInterval(4)
+        f.hardware.commitMute(on: 12)
+        f.model.refresh()
+        #expect(f.hardware.selections.isEmpty)
+        #expect(f.hardware.muteWrites.count == 1)
+        #expect(f.model.outputRouting.confirmed?.output.uid == "headphone")
+    }
+
     @Test func disconnectedHeadphoneMutesOnlyTheUnexpectedSpeaker() throws {
         let f = try Fixture(headphoneSelected: true)
         defer { f.close() }

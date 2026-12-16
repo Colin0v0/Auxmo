@@ -42,13 +42,25 @@ struct ApplicationVolumeSection: View {
                     if let error = model.processError {
                         PanelError(text: L10n.text(error, language: language)).padding(16)
                     }
-                    if model.playingApplications.isEmpty && model.processError == nil {
+                    let inactive = model.inactiveControlledApplications
+                    if model.playingApplications.isEmpty && inactive.isEmpty && model.processError == nil {
                         emptyState
                     }
                     ForEach(model.playingApplications) { app in
                         if let state = model.mixStates[app.id] {
                             applicationRow(app, state: state)
                                 .transition(PanelStyle.transition(reduceMotion: reduceMotion))
+                        }
+                    }
+                    if !inactive.isEmpty {
+                        Text(L10n.text("静音、暂停或需要处理", language: language))
+                            .font(PanelStyle.captionFont).foregroundStyle(PanelStyle.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, PanelMetrics.horizontalInset).padding(.vertical, 6)
+                        ForEach(inactive) { app in
+                            if let state = model.mixStates[app.id] {
+                                applicationRow(app, state: state)
+                            }
                         }
                     }
                 }

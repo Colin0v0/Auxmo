@@ -6,6 +6,30 @@ import Testing
 /// 输出切换回归测试：使用内存 HAL 夹具与可控单调时钟验证准备、提交与失败清理。
 @MainActor
 struct OutputSwitchTransactionTests {
+    @Test func missingCaptureObjectRequiresFreshFramesBeforeResumingSameTap() throws {
+        let h = SwitchTransactionHarness()
+        let (_, coordinator) = h.makeSystem()
+        let app = AudioProcessGroup(id: "bundle:test.music", bundleID: "test.music",
+                                    processIDs: [1001], objectIDs: [501])
+        coordinator.reconcile(h.makeWorld(groups: [app]))
+        let session = try #require(coordinator.sessions[app.id])
+        h.captureReadError = AudioFailure("捕获对象换号", status: HAL.badObjectStatus)
+        coordinator.reconcile(h.makeWorld(groups: [app]))
+        #expect(session.isSuspendedForOutputChange && !session.isActive)
+        h.captureReadError = nil
+        coordinator.reconcile(h.makeWorld(groups: [app]))
+        #expect(coordinator.hasPendingOutputSwitch)
+        h.pumpSource(for: app.id, amplitude: 0.5, frames: 1024)
+        let first = h.pullSink(deviceID: h.speaker.id, frames: 512)
+        #expect(!first.isEmpty && first.allSatisfy { $0 == 0 })
+        coordinator.reconcile(h.makeWorld(groups: [app]))
+        #expect(session.isActive && h.createdTaps == 1)
+        h.pumpSource(for: app.id, amplitude: 0.5, frames: 1024)
+        #expect(h.pullSink(deviceID: h.speaker.id, frames: 512).contains { abs($0) > 0.05 })
+        try coordinator.shutdown()
+        #expect(h.liveCallbackCount == 0)
+    }
+
     @Test func userSwitchCommitsOnlyAfterCallbackAndFreshEdgeFramesAndSharedSinkDoesNotFalseReady() throws {
         let harness = SwitchTransactionHarness()
         let (engine, coordinator) = harness.makeSystem()
@@ -926,6 +950,7 @@ private final class SwitchTransactionHarness {
     var systemSelectedID: AudioDeviceID
     var clock = Date(timeIntervalSince1970: 10_000)
     var monotonicClock: TimeInterval = 500
+    var captureReadError: AudioFailure?
     var captureSampleRate: Double = 48_000
     var validateOutputError: Error?
     var failSinkStartForDeviceID: AudioDeviceID?
@@ -992,7 +1017,10 @@ private final class SwitchTransactionHarness {
                 }
                 return id
             },
-            captureFormat: { _ in self.pcmFormat(sampleRate: self.captureSampleRate) },
+            captureFormat: { _ in
+                if let error = self.captureReadError { throw error }
+                return self.pcmFormat(sampleRate: self.captureSampleRate)
+            },
             createIO: { deviceID, proc, ctx in
                 self.sourceCallbacks[deviceID] = (proc, ctx)
                 return proc

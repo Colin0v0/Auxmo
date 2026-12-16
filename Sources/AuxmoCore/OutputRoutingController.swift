@@ -119,6 +119,8 @@ public final class OutputRoutingController {
     public var isAwaitingOutputProtection: Bool { pendingOutputProtection != nil }
     /// APP 接管后声音由本进程重放；只要仍有活动会话在已确认路由，就属于真实播放事实。
     public var localPlaybackOnConfirmedRoute: (() -> Bool)?
+    /// 面板掌握真实电平，可否决仅由静音流触发的内置扬声器抢回。
+    public var hasRecentPlaybackSignal: (() -> Bool)?
     /// 用户正在控制中心或声音设置里明确选择输出时，外部变化属于用户意图，不能抢回。
     public var isUserSelectingOutput: (() -> Bool)?
     public var retainedRoute: MultiOutputRoute? { resources.route }
@@ -163,6 +165,8 @@ public final class OutputRoutingController {
     private var memberRecoveryRequiresEvidence: Set<String> = []
     /// 默认输出被抢占但真实播放仍在原路由时，恢复一次默认输出，不拆正在工作的会话。
     private var preemption = OutputPreemptionGuard()
+    /// 蓝牙设备上线和系统切换默认输出可能分两次通知。只记录新出现或换号的设备。
+    private var bluetoothArrivalDeadlines: [String: TimeInterval] = [:]
     /// 抢占提示只对触发它的那台设备有效；用户换到其他设备后不再显示旧提示。
     private var warningDeviceUID: String?
     /// 熄屏前正在使用的显示器输出（HDMI/DisplayPort），亮屏回归时允许无感接回。
@@ -403,6 +407,20 @@ public final class OutputRoutingController {
             let systemSelected = try hardware.selectedSystemOutputID()
             observationDeadline = nil
             observationDeferred = false
+            bluetoothArrivalDeadlines = bluetoothArrivalDeadlines.filter { $0.value > current }
+            if let previous = latestSnapshot {
+                // 整批设备同时换号时，耳机 UID 连续存在并不能证明它刚刚重连。
+                let speakerUnchanged = snapshot.outputs.contains { speaker in
+                    speaker.transport == kAudioDeviceTransportTypeBuiltIn
+                        && previous.outputs.contains { $0.uid == speaker.uid && $0.id == speaker.id }
+                }
+                for output in snapshot.outputs where output.isBluetooth {
+                    let prior = previous.outputs.first { $0.uid == output.uid }
+                    if prior == nil || (speakerUnchanged && prior?.id != output.id) {
+                        bluetoothArrivalDeadlines[output.uid] = current + confirmationTimeout
+                    }
+                }
+            }
             latestSnapshot = snapshot
             resources.recordUnmanagedOutputs(in: snapshot)
             state.actualOutput = snapshot.outputs.first { $0.id == snapshot.selectedID }
@@ -608,14 +626,26 @@ public final class OutputRoutingController {
                     let presentIDs = Set(snapshot.outputs.map(\.id))
                     let routeIDs = confirmedDeviceIDs(confirmed, in: snapshot).intersection(presentIDs)
                     let knownIDs = Set(snapshot.outputs.map(\.id)).union(routeIDs)
-                    let reportedIDs = try hardware.activePlaybackDeviceIDs()
+                    // 系统已切到刚上线的蓝牙设备时，旧进程和本地重放仍可能短暂指向内置扬声器。
+                    // 这些旧信息不能授权写回外放。仍走下方佩戴检查和意外输出静音保护。
+                    let adoptingBluetooth: Bool
+                    if let selectedOutput, selectedOutput.isBluetooth,
+                       confirmed.output.transport == kAudioDeviceTransportTypeBuiltIn {
+                        // 静音确认可能晚于上线窗口，不能在确认后再次按旧进程报告抢回扬声器。
+                        adoptingBluetooth = bluetoothArrivalDeadlines[selectedOutput.uid] != nil
+                            || protectedUnexpectedOutputUID == selectedOutput.uid
+                            || hasRecentPlaybackSignal?() == false
+                    } else {
+                        adoptingBluetooth = false
+                    }
+                    let reportedIDs = adoptingBluetooth ? [] : try hardware.activePlaybackDeviceIDs()
                     let activeIDs = reportedIDs.filter { knownIDs.contains($0) }
                     // 失效句柄和残留的进程报告不能证明旧路由仍在播放，也不能授权抢回旧输出。
                     let confirmedAvailable = try snapshot.outputs.contains(where: {
                         $0.id == confirmed.output.id && $0.uid == confirmed.output.uid
                     })
                         && hardware.isAlive(confirmed.output.id)
-                    let localPlayback = confirmedAvailable && (localPlaybackOnConfirmedRoute?() == true)
+                    let localPlayback = !adoptingBluetooth && confirmedAvailable && (localPlaybackOnConfirmedRoute?() == true)
                     let userSelecting = isUserSelectingOutput?() == true
                     if confirmedAvailable, !userSelecting, !localPlayback, !reportedIDs.isEmpty, activeIDs.isEmpty,
                        reportedIDs.allSatisfy({ !presentIDs.contains($0) }) {
